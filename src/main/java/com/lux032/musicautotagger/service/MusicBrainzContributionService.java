@@ -846,6 +846,7 @@ public class MusicBrainzContributionService implements AutoCloseable {
                 ct.setMbExistingComposers(ot.composers());
                 ct.setMbExistingLyricists(ot.lyricists());
                 ct.setMbExistingArrangers(ot.arrangers());
+                ct.setMbHasWorkLink(ot.hasWorkLink());
                 ct.setMbMissingRoles(miss);
                 if (MbMissingCreditsEvaluator.isMissing(miss)) {
                     remaining++;

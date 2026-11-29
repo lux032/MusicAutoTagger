@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MusicAutoTagger · MusicBrainz Works & Credits Helper
 // @namespace    https://github.com/lux032/MusicAutoTagger
-// @version      1.1.0
-// @description  将 MusicAutoTagger 整理的词曲编关系一键预填到 MusicBrainz 关系编辑页（仅写入编辑器供人工复核，绝不自动提交）
+// @version      1.2.0
+// @description  将 MusicAutoTagger 整理的词曲编关系一键预填到 MusicBrainz 关系编辑页（支持伴奏复用原曲 Work、karaoke 属性与伴奏录音关系，仅写入编辑器供人工复核，绝不自动提交）
 // @author       MusicAutoTagger
 // @match        https://musicbrainz.org/release/*/edit-relationships*
 // @match        https://beta.musicbrainz.org/release/*/edit-relationships*
@@ -15,8 +15,39 @@
 
     const HASH_PREFIX = '#mat-works=';
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    // 严格限定明确的版本/编曲/伴奏标记，避免把 "(Midnight)" 等标题本体括号误判为衍生版
-    const ALT_VERSION_SUFFIX_RE = /\s*[\(\uFF08\[](?:[^)\uFF09\]]*\b(?:ver\.?|version|remix|mix|edit|inst\.?|instrumental|off\s*vocal|karaoke|acoustic|live|short\s*ver\.?|full\s*ver\.?|tv\s*size|radio\s*edit|piano\s*ver\.?|orchestra(?:l)?|ballad|dub|club\s*mix|extended|reprise|demo|arrangement|arr\.?|remaster(?:ed)?)\b[^)\uFF09\]]*|(?:カラオケ|インスト|リアレンジ|アレンジ|リミックス)[^)\uFF09\]]*)[\)\uFF09\]]\s*$/i;
+    const MAX_PEEL_PASSES = 3;
+    const MAX_SUFFIX_LEN = 80;
+
+    // 与后端 TrackVersionSuffixSupport 保持一致的衍生后缀与伴奏分类规则（排除 無伴奏/无伴奏 清唱）
+    const EXPLICIT_KARAOKE_RE = /(?<![a-z0-9])(?:karaoke|off[\s\u3000]*-?[\s\u3000]*vocal(?:[\s\u3000]+ver\.?)?|offvocal|less[\s\u3000]*-?[\s\u3000]*vocal|without[\s\u3000]+vocals?|no[\s\u3000]+vocals?|vocal[\s\u3000]*-?[\s\u3000]*less|vocalless|backing[\s\u3000]+track|back[\s\u3000]+track|minus[\s\u3000]+one)(?![a-z0-9])|カラオケ|(?<![無无])伴奏/i;
+    const INSTRUMENTAL_ARRANGEMENT_RE = /(?<![a-z0-9])(?:(?:piano|orchestra(?:l)?|strings|violin|cello|harp|music[\s\u3000]*box|orgel)[\s\u3000]+(?:ver\.?|version|arr\.?|arrangement|inst\.?|instrumental|mix|solo)|orchestra(?:l)?|acoustic[\s\u3000]+(?:inst\.?|instrumental|solo)|music[\s\u3000]*box|orgel)(?![a-z0-9])|オルゴール|(?:ピアノ|オーケストラ|ストリングス).{0,6}(?:バージョン|アレンジ|インスト|ver\.?)/i;
+    const COMPOUND_QUALIFIER_IN_KARAOKE_RE = /(?<![a-z0-9])(?:tv[\s\u3000]*size|tv[\s\u3000]*ver\.?|anime[\s\u3000]*size|short[\s\u3000]*ver\.?|short[\s\u3000]*edit|movie[\s\u3000]*size|game[\s\u3000]*size|radio[\s\u3000]*edit|live|remix|acoustic|ballad|dub|club[\s\u3000]*mix|extended|piano|orchestra(?:l)?|strings)(?![a-z0-9])|ライブ|ライヴ|リミックス|リアレンジ/i;
+    const GENERIC_INSTRUMENTAL_RE = /(?<![a-z0-9])(?:instrumental|inst\.?)(?![a-z0-9])|インスト|純音楽|纯音乐/i;
+    const LIVE_RE = /(?<![a-z0-9])live(?![a-z0-9])|ライブ|ライヴ/i;
+    const PARTIAL_RE = /(?<![a-z0-9])(?:tv[\s\u3000]*size|tv[\s\u3000]*ver\.?|anime[\s\u3000]*size|short[\s\u3000]*ver\.?|short[\s\u3000]*edit|movie[\s\u3000]*size|game[\s\u3000]*size|radio[\s\u3000]*edit)(?![a-z0-9])/i;
+    const OTHER_VERSION_RE = /(?<![a-z0-9])(?:ver\.?|version|remix|mix|edit|acoustic|full[\s\u3000]*ver\.?|ballad|dub|club[\s\u3000]*mix|extended|reprise|demo|arrangement|arr\.?|remaster(?:ed)?)(?![a-z0-9])|リアレンジ|アレンジ|リミックス|バージョン/i;
+    const WHOLE_UNPAIRED_VERSION_PHRASE_RE = /^(?:(?:original|tv|anime|movie|game|short|full|radio|piano|orchestra(?:l)?|strings|violin|cello|harp|acoustic|club|extended|ballad|dub|bonus|solo|music[\s\u3000]*box|orgel)[\s\u3000\-・]*|(?:オリジナル|ピアノ|オーケストラ|ストリングス|アコースティック)[\s\u3000・]*){0,2}(?:karaoke|off[\s\u3000]*-?[\s\u3000]*vocal|offvocal|less[\s\u3000]*-?[\s\u3000]*vocal|without[\s\u3000]+vocals?|no[\s\u3000]+vocals?|vocal[\s\u3000]*-?[\s\u3000]*less|vocalless|backing[\s\u3000]+track|back[\s\u3000]+track|minus[\s\u3000]+one|instrumental|inst\.?|live|tv[\s\u3000]*size|tv[\s\u3000]*ver\.?|anime[\s\u3000]*size|short[\s\u3000]*ver\.?|short[\s\u3000]*edit|movie[\s\u3000]*size|game[\s\u3000]*size|radio[\s\u3000]*edit|remix|mix|edit|ver\.?|version|arrangement|arr\.?|remaster(?:ed)?|reprise|demo|orchestra(?:l)?|music[\s\u3000]*box|orgel|カラオケ|インスト(?:ゥルメンタル)?|(?<![無无])伴奏|純音楽|纯音乐|ライブ|ライヴ|オルゴール|リアレンジ|アレンジ|リミックス|バージョン)(?:[\s\u3000\-・]*(?:ver\.?|version|edit|mix|arr\.?|arrangement|track|solo|inst\.?|instrumental|バージョン|アレンジ)){0,2}$/i;
+
+    const TRAILING_PAIRED_RES = [
+        /^(.*?)[\s\u3000]*\(([^()]{1,80})\)[\s\u3000]*$/,
+        /^(.*?)[\s\u3000]*\uFF08([^\uFF08\uFF09]{1,80})\uFF09[\s\u3000]*$/,
+        /^(.*?)[\s\u3000]*\[([^\[\]]{1,80})\][\s\u3000]*$/,
+        /^(.*?)[\s\u3000]*\u3010([^\u3010\u3011]{1,80})\u3011[\s\u3000]*$/,
+        /^(.*?)[\s\u3000]*\u300A([^\u300A\u300B]{1,80})\u300B[\s\u3000]*$/,
+        /^(.*?)[\s\u3000]*[~\u301C\uFF5E][\s\u3000]*([^~\u301C\uFF5E]{1,80}?)[\s\u3000]*[~\u301C\uFF5E][\s\u3000]*$/,
+    ];
+    // 贪婪前缀定位到最右侧无闭合分隔符，避免把 "Rock - Roll - Live" 误切到第一个 "-"
+    const TRAILING_SEPARATOR_RE = /^(.*)[\s\u3000]+[-–—/／][\s\u3000]+([^()\[\]\uFF08\uFF09\u3010\u3011]{1,48})$/;
+
+    const KARAOKE_REC_LINK_TYPE_GID = '39a08d0e-26e4-44fb-ae19-906f5fe9435d';
+    const PERF_ATTR_GIDS = {
+        karaoke: '3d984f6e-bbe2-4620-9425-5f32e945b60d',
+        instrumental: 'c031ed4f-c9bb-4394-8cf5-e8ce4db512ae',
+        live: '70007db6-a8bc-46d7-a770-80e6a0bb551a',
+        partial: 'd2b63be6-91ec-426a-987a-30b47f8aae2d',
+    };
+    const VALID_PERF_ATTRS = new Set(Object.keys(PERF_ATTR_GIDS));
+
     const REL_STATUS_ADD = 1;
     const REL_STATUS_REMOVE = 3;
     const FETCH_TIMEOUT_MS = 10000;
@@ -88,10 +119,170 @@
             .replace(/[\u3000\s]+/g, ' ');
     }
 
+    function isDashChar(ch) {
+        return ch === '-' || ch === '\u2013' || ch === '\u2014';
+    }
+
+    function isAsciiAlnum(ch) {
+        if (!ch) return false;
+        const code = ch.charCodeAt(0);
+        return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+    }
+
+    function isExplicitKaraokeTitle(title) {
+        const s = String(title || '').trim();
+        if (!s) return false;
+        return EXPLICIT_KARAOKE_RE.test(s);
+    }
+
+    function isInstrumentalOrKaraokeTitle(title) {
+        const s = String(title || '').trim();
+        if (!s) return false;
+        if (EXPLICIT_KARAOKE_RE.test(s) || GENERIC_INSTRUMENTAL_RE.test(s)) return true;
+        return analyzeTrackVersion(s).isInstrumentalOrKaraoke;
+    }
+
+    function classifyVersionSegment(segment) {
+        const s = String(segment || '').trim();
+        if (!s) return 'NONE';
+        if (EXPLICIT_KARAOKE_RE.test(s)) return 'KARAOKE';
+        if (INSTRUMENTAL_ARRANGEMENT_RE.test(s)) return 'INSTRUMENTAL';
+        if (GENERIC_INSTRUMENTAL_RE.test(s)) return 'KARAOKE';
+        if (LIVE_RE.test(s)) return 'LIVE';
+        if (PARTIAL_RE.test(s)) return 'PARTIAL';
+        if (OTHER_VERSION_RE.test(s)) return 'OTHER';
+        return 'NONE';
+    }
+
+    function peelSuffixOnce(text) {
+        for (const re of TRAILING_PAIRED_RES) {
+            const m = re.exec(text);
+            if (!m) continue;
+            const base = (m[1] || '').trim();
+            const inside = (m[2] || '').trim();
+            if (!base || !inside) continue;
+            const kind = classifyVersionSegment(inside);
+            if (kind !== 'NONE') {
+                return { base, rawSuffix: text.slice(base.length), kind };
+            }
+        }
+        // 匹配连字符包裹后缀（如 "-instrumental-"、"-off-vocal-"），从右向左扫以保护内部连字符
+        const end = text.length - 1;
+        if (end >= 3 && isDashChar(text[end])) {
+            const minOpen = Math.max(1, end - MAX_SUFFIX_LEN - 1);
+            for (let open = end - 1; open >= minOpen; open--) {
+                if (!isDashChar(text[open])) continue;
+                if (isAsciiAlnum(text[open - 1])) continue;
+                const inside = text.slice(open + 1, end).trim();
+                if (!inside || inside.length > MAX_SUFFIX_LEN) continue;
+                const kind = classifyVersionSegment(inside);
+                if (kind === 'NONE') continue;
+                const base = text.slice(0, open).trim();
+                if (base) {
+                    return { base, rawSuffix: text.slice(base.length), kind };
+                }
+            }
+        }
+        // 匹配尾部最右侧无闭合分隔符后缀（如 "Song - instrumental"、"Rock - Roll - Live"），整段校验防误拆
+        const sep = TRAILING_SEPARATOR_RE.exec(text);
+        if (sep) {
+            const base = (sep[1] || '').trim();
+            const tail = (sep[2] || '').trim();
+            if (base && tail && tail.length <= 36 && WHOLE_UNPAIRED_VERSION_PHRASE_RE.test(tail)) {
+                const kind = classifyVersionSegment(tail);
+                if (kind !== 'NONE') {
+                    return { base, rawSuffix: text.slice(base.length), kind };
+                }
+            }
+        }
+        return null;
+    }
+
+    function pickPrimaryVersionKind(kinds) {
+        if (kinds.has('KARAOKE')) return 'KARAOKE';
+        if (kinds.has('INSTRUMENTAL')) return 'INSTRUMENTAL';
+        if (kinds.has('LIVE')) return 'LIVE';
+        if (kinds.has('PARTIAL')) return 'PARTIAL';
+        if (kinds.has('OTHER')) return 'OTHER';
+        return 'NONE';
+    }
+
+    function performanceAttrForKind(kind) {
+        if (kind === 'KARAOKE') return 'karaoke';
+        if (kind === 'INSTRUMENTAL') return 'instrumental';
+        if (kind === 'LIVE') return 'live';
+        if (kind === 'PARTIAL') return 'partial';
+        return '';
+    }
+
+    function analyzeTrackVersion(rawTitle) {
+        const original = String(rawTitle || '').trim();
+        if (!original) {
+            return {
+                strippedBase: null,
+                karaokeBase: null,
+                intermediateBases: [],
+                primaryKind: 'NONE',
+                suggestedPerformanceAttr: '',
+                isKaraokeLike: false,
+                isInstrumentalOrKaraoke: false,
+            };
+        }
+        let current = original;
+        const intermediateBases = [];
+        const steps = [];
+        const kinds = new Set();
+        for (let pass = 0; pass < MAX_PEEL_PASSES; pass++) {
+            const step = peelSuffixOnce(current);
+            if (!step || !step.base || step.base === current) break;
+            kinds.add(step.kind);
+            steps.push(step);
+            current = step.base;
+            intermediateBases.push(current);
+        }
+        if (!intermediateBases.length) {
+            return {
+                strippedBase: null,
+                karaokeBase: null,
+                intermediateBases: [],
+                primaryKind: 'NONE',
+                suggestedPerformanceAttr: '',
+                isKaraokeLike: false,
+                isInstrumentalOrKaraoke: false,
+            };
+        }
+        let karaokeBase = null;
+        if (kinds.has('KARAOKE')) {
+            const hasCompoundKaraokeStep = steps.some(
+                (st) => st.kind === 'KARAOKE' && COMPOUND_QUALIFIER_IN_KARAOKE_RE.test(st.rawSuffix || '')
+            );
+            if (!hasCompoundKaraokeStep) {
+                let kb = current;
+                for (let i = steps.length - 1; i >= 0; i--) {
+                    if (steps[i].kind !== 'KARAOKE' && steps[i].rawSuffix) {
+                        kb += steps[i].rawSuffix;
+                    }
+                }
+                kb = kb.trim();
+                if (kb && kb !== original) {
+                    karaokeBase = kb;
+                }
+            }
+        }
+        const primaryKind = pickPrimaryVersionKind(kinds);
+        return {
+            strippedBase: current,
+            karaokeBase,
+            intermediateBases,
+            primaryKind,
+            suggestedPerformanceAttr: performanceAttrForKind(primaryKind),
+            isKaraokeLike: primaryKind === 'KARAOKE',
+            isInstrumentalOrKaraoke: primaryKind === 'KARAOKE' || primaryKind === 'INSTRUMENTAL',
+        };
+    }
+
     function stripVersionSuffix(title) {
-        const raw = String(title || '').trim();
-        const stripped = raw.replace(ALT_VERSION_SUFFIX_RE, '').trim();
-        return stripped && stripped !== raw ? stripped : null;
+        return analyzeTrackVersion(title).strippedBase;
     }
 
     function el(tag, attrs, children) {
@@ -154,13 +345,74 @@
         return null;
     }
 
+    function findLinkTypeByGidOrName(gid, type0, type1, name) {
+        const map = window.MB && window.MB.linkedEntities && window.MB.linkedEntities.link_type;
+        if (!map) return null;
+        if (gid && map[gid]) {
+            return map[gid];
+        }
+        if (gid) {
+            const want = String(gid).toLowerCase();
+            for (const lt of Object.values(map)) {
+                if (lt && String(lt.gid || '').toLowerCase() === want) {
+                    return lt;
+                }
+            }
+        }
+        return findLinkType(type0, type1, name);
+    }
+
     function findRecordingOfLinkType() {
         const mb = window.MB;
-        const gid = mb && mb.constants && mb.constants.RECORDING_OF_LINK_TYPE_GID;
-        if (gid && mb.linkedEntities && mb.linkedEntities.link_type && mb.linkedEntities.link_type[gid]) {
-            return mb.linkedEntities.link_type[gid];
+        const gid = (mb && mb.constants && mb.constants.RECORDING_OF_LINK_TYPE_GID)
+            || 'a3005666-a872-32c3-ad06-98af558e99b0';
+        return findLinkTypeByGidOrName(gid, 'recording', 'work', 'performance');
+    }
+
+    function findKaraokeRecordingLinkType() {
+        return findLinkTypeByGidOrName(KARAOKE_REC_LINK_TYPE_GID, 'recording', 'recording', 'karaoke');
+    }
+
+    function findPerformanceAttributeEntity(attrKey) {
+        const key = String(attrKey || '').trim().toLowerCase();
+        if (!key || !VALID_PERF_ATTRS.has(key)) return null;
+        const map = window.MB && window.MB.linkedEntities && window.MB.linkedEntities.link_attribute_type;
+        if (!map) return null;
+        const gid = PERF_ATTR_GIDS[key];
+        if (gid && map[gid]) {
+            return map[gid];
         }
-        return findLinkType('recording', 'work', 'performance');
+        for (const ent of Object.values(map)) {
+            if (!ent) continue;
+            if (gid && String(ent.gid || '').toLowerCase() === gid) {
+                return ent;
+            }
+            if (String(ent.name || '').trim().toLowerCase() === key) {
+                return ent;
+            }
+        }
+        return null;
+    }
+
+    function buildLinkAttributesTree(attrKey) {
+        const mb = window.MB;
+        const emptyTree = (mb && mb.tree && mb.tree.empty) || [];
+        const key = String(attrKey || '').trim().toLowerCase();
+        if (!key || !VALID_PERF_ATTRS.has(key)) {
+            return { tree: emptyTree, missingAttr: null };
+        }
+        const attrType = findPerformanceAttributeEntity(key);
+        if (!attrType || typeof attrType.id !== 'number') {
+            return { tree: emptyTree, missingAttr: key };
+        }
+        const item = { type: attrType, typeID: attrType.id };
+        if (mb && mb.tree && typeof mb.tree.fromDistinctAscArray === 'function') {
+            return { tree: mb.tree.fromDistinctAscArray([item]), missingAttr: null };
+        }
+        if (mb && mb.tree && typeof mb.tree.create === 'function') {
+            return { tree: mb.tree.create(item), missingAttr: null };
+        }
+        return { tree: [item], missingAttr: null };
     }
 
     function findSongWorkTypeId() {
@@ -194,9 +446,14 @@
         const byRecordingGid = new Map();
         const byRecordingId = new Map();
         const byPos = new Map();
+        const allEditorTracks = [];
+        const editorBaseByTitle = new Map();
+        const editorNonKaraokeByTitle = new Map();
+        const workById = new Map();
 
         if (state && state.mediums) {
             for (const [medium, recordingStateTree] of mb.tree.iterate(state.mediums)) {
+                const discNo = Number(medium.position) || 1;
                 const recStateByIdLocal = new Map();
                 for (const recState of mb.tree.iterate(recordingStateTree)) {
                     const rec = recState.recording;
@@ -205,6 +462,11 @@
                     byRecordingId.set(rec.id, { medium, recordingState: recState });
                     if (rec.gid) {
                         byRecordingGid.set(rec.gid.toLowerCase(), { medium, recordingState: recState });
+                    }
+                    for (const ws of getActiveRelatedWorks(recState)) {
+                        if (ws.work && !workById.has(ws.work.id)) {
+                            workById.set(ws.work.id, ws.work);
+                        }
                     }
                 }
                 const loaded = state.loadedTracks && typeof state.loadedTracks.get === 'function'
@@ -217,12 +479,37 @@
                     const recState = recStateByIdLocal.get(tr.recording.id);
                     if (!recState) continue;
                     const pos = Number(tr.position) || (idx + 1);
-                    const key = (Number(medium.position) || 1) + ':' + pos;
-                    byPos.set(key, { medium, track: tr, recordingState: recState });
+                    const key = discNo + ':' + pos;
+                    const title = String(tr.name || tr.recording.name || '');
+                    const entry = { medium, track: tr, recordingState: recState, discNo, trackNo: pos, title };
+                    byPos.set(key, entry);
+                    allEditorTracks.push(entry);
+
+                    const titleKey = normalizeTitleKey(title);
+                    if (titleKey) {
+                        const ver = analyzeTrackVersion(title);
+                        const isInst = ver.isInstrumentalOrKaraoke || isInstrumentalOrKaraokeTitle(title);
+                        if (!ver.strippedBase && !isInst) {
+                            if (!editorBaseByTitle.has(titleKey)) editorBaseByTitle.set(titleKey, []);
+                            editorBaseByTitle.get(titleKey).push(entry);
+                        }
+                        if (!isInst) {
+                            if (!editorNonKaraokeByTitle.has(titleKey)) editorNonKaraokeByTitle.set(titleKey, []);
+                            editorNonKaraokeByTitle.get(titleKey).push(entry);
+                        }
+                    }
                 }
             }
         }
-        return { byRecordingGid, byRecordingId, byPos };
+        return {
+            byRecordingGid,
+            byRecordingId,
+            byPos,
+            allEditorTracks,
+            editorBaseByTitle,
+            editorNonKaraokeByTitle,
+            workById,
+        };
     }
 
     function iterateTargetTypeGroupRelationships(targetTypeGroups) {
@@ -272,6 +559,48 @@
             }
         }
         return null;
+    }
+
+    function hasPerformanceAttributeOnRecording(recordingState, attrKey) {
+        if (!recordingState || !attrKey) return false;
+        const wantKey = String(attrKey).toLowerCase();
+        const wantGid = PERF_ATTR_GIDS[wantKey] || null;
+        const attrEntity = findPerformanceAttributeEntity(wantKey);
+        const wantId = attrEntity && typeof attrEntity.id === 'number' ? attrEntity.id : null;
+        const rels = iterateTargetTypeGroupRelationships(recordingState.targetTypeGroups);
+        for (const rel of rels) {
+            if (!rel.entity0 || rel.entity0.entityType !== 'recording'
+                    || !rel.entity1 || rel.entity1.entityType !== 'work') {
+                continue;
+            }
+            if (!rel.attributes || !window.MB || !window.MB.tree) continue;
+            for (const attr of window.MB.tree.iterate(rel.attributes)) {
+                if (!attr) continue;
+                const aType = attr.type || attr;
+                if (wantId != null && (attr.typeID === wantId || aType.id === wantId)) return true;
+                if (wantGid && String(aType.gid || '').toLowerCase() === wantGid) return true;
+                if (String(aType.name || attr.typeName || '').toLowerCase() === wantKey) return true;
+            }
+        }
+        return false;
+    }
+
+    function hasExistingRecordingRelationship(recStateA, recStateB, linkTypeId) {
+        if (!recStateA || !recStateB || !recStateA.recording || !recStateB.recording) return false;
+        const idA = recStateA.recording.id;
+        const idB = recStateB.recording.id;
+        for (const st of [recStateA, recStateB]) {
+            for (const rel of iterateTargetTypeGroupRelationships(st.targetTypeGroups)) {
+                if (rel.linkTypeID !== linkTypeId) continue;
+                const e0 = rel.entity0;
+                const e1 = rel.entity1;
+                if (!e0 || !e1 || e0.entityType !== 'recording' || e1.entityType !== 'recording') continue;
+                if ((e0.id === idA && e1.id === idB) || (e0.id === idB && e1.id === idA)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     function hasExistingArtistRelationship(targetTypeGroups, linkTypeId, artistGid) {
@@ -474,9 +803,36 @@
             }
         }
 
-        // 先扫描全部曲目以建立基准曲名索引（支持衍生版排在原版之前或之后）
+        function lookupPlanIdx(list, selfIdx) {
+            if (!Array.isArray(list) || !list.length) return { status: 'none', value: null };
+            let matched = null;
+            for (const idx of list) {
+                if (idx == null || idx === selfIdx) continue;
+                if (matched != null) return { status: 'ambiguous', value: null }; // 同名存在多轨歧义，拒绝猜测且禁止回落编辑器
+                matched = idx;
+            }
+            return matched != null ? { status: 'unique', value: matched } : { status: 'none', value: null };
+        }
+
+        function findUniqueEditorEntry(list, selfRecId) {
+            if (!Array.isArray(list) || !list.length) return null;
+            let matched = null;
+            for (const entry of list) {
+                if (!entry || !entry.recordingState || !entry.recordingState.recording) continue;
+                const recId = entry.recordingState.recording.id;
+                if (selfRecId != null && recId === selfRecId) continue;
+                if (matched && matched.recordingState.recording.id !== recId) return null; // 同名多录音歧义，拒绝猜测
+                if (!matched) matched = entry;
+            }
+            return matched;
+        }
+
+        // Pass 1: 扫描全部曲目分析衍生后缀并建立无歧义基准曲名索引（支持衍生版排在原版之前或之后）
         const rawTracks = [];
-        const baseTrackIdxByTitle = new Map();
+        const nonDerivativeByTitle = new Map();
+        const nonKaraokeByTitle = new Map();
+        const planIdxByRecGid = new Map();
+        const planIdxByPos = new Map();
         for (let i = 0; i < payload.tracks.length; i++) {
             const tr = payload.tracks[i];
             if (!tr) continue;
@@ -489,25 +845,86 @@
                 : (index.byPos.get(discNo + ':' + trackNo) || null);
             const title = String(tr.title || (matched && matched.recordingState.recording.name) || ('Track ' + trackNo));
             const planIdx = rawTracks.length;
-            const strippedBase = stripVersionSuffix(title);
+            const versionInfo = analyzeTrackVersion(title);
             const titleKey = normalizeTitleKey(title);
-            if (!strippedBase && !baseTrackIdxByTitle.has(titleKey)) {
-                baseTrackIdxByTitle.set(titleKey, planIdx);
+            const isInstOrKaraoke = versionInfo.isInstrumentalOrKaraoke || isInstrumentalOrKaraokeTitle(title);
+            if (titleKey) {
+                if (!versionInfo.strippedBase && !isInstOrKaraoke) {
+                    if (!nonDerivativeByTitle.has(titleKey)) nonDerivativeByTitle.set(titleKey, []);
+                    nonDerivativeByTitle.get(titleKey).push(planIdx);
+                }
+                if (!isInstOrKaraoke) {
+                    if (!nonKaraokeByTitle.has(titleKey)) nonKaraokeByTitle.set(titleKey, []);
+                    nonKaraokeByTitle.get(titleKey).push(planIdx);
+                }
             }
-            rawTracks.push({ tr, discNo, trackNo, recGid, matched, title, strippedBase, planIdx });
+            if (recGid && !planIdxByRecGid.has(recGid)) {
+                planIdxByRecGid.set(recGid, planIdx);
+            }
+            const posKey = discNo + ':' + trackNo;
+            if (!planIdxByPos.has(posKey)) {
+                planIdxByPos.set(posKey, planIdx);
+            }
+            rawTracks.push({
+                tr,
+                discNo,
+                trackNo,
+                recGid,
+                matched,
+                title,
+                versionInfo,
+                strippedBase: versionInfo.strippedBase,
+                planIdx,
+            });
         }
-        for (const rt of rawTracks) {
-            const titleKey = normalizeTitleKey(rt.title);
-            if (!baseTrackIdxByTitle.has(titleKey)) {
-                baseTrackIdxByTitle.set(titleKey, rt.planIdx);
+
+        // 若引用携带 recordingId，视为权威键，失配时严禁回退到 discNo:trackNo 曲序
+        function resolvePlanIdxFromRef(ref, selfIdx) {
+            if (!ref || typeof ref !== 'object') return null;
+            const hasRawRecId = typeof ref.recordingId === 'string' && ref.recordingId.trim().length > 0;
+            if (hasRawRecId) {
+                const refGid = isValidUuid(ref.recordingId) ? ref.recordingId.trim().toLowerCase() : null;
+                if (!refGid || !planIdxByRecGid.has(refGid)) return null;
+                const idx = planIdxByRecGid.get(refGid);
+                return idx !== selfIdx ? idx : null;
             }
+            const refPos = (Number(ref.discNo) || 1) + ':' + (Number(ref.trackNo) || 0);
+            if (planIdxByPos.has(refPos)) {
+                const idx = planIdxByPos.get(refPos);
+                return idx !== selfIdx ? idx : null;
+            }
+            return null;
+        }
+
+        function resolveEditorTrackFromRef(ref, selfRecId) {
+            if (!ref || typeof ref !== 'object') return null;
+            const hasRawRecId = typeof ref.recordingId === 'string' && ref.recordingId.trim().length > 0;
+            let found = null;
+            if (hasRawRecId) {
+                const refGid = isValidUuid(ref.recordingId) ? ref.recordingId.trim().toLowerCase() : null;
+                if (!refGid || !index.byRecordingGid.has(refGid)) return null;
+                const byGid = index.byRecordingGid.get(refGid);
+                found = index.allEditorTracks.find((e) => e.recordingState.recording.id === byGid.recordingState.recording.id)
+                    || {
+                        discNo: Number(ref.discNo) || (byGid.medium && Number(byGid.medium.position)) || 1,
+                        trackNo: Number(ref.trackNo) || 0,
+                        title: String(ref.title || byGid.recordingState.recording.name || ''),
+                        recordingState: byGid.recordingState,
+                    };
+            } else if (ref.trackNo) {
+                found = index.byPos.get((Number(ref.discNo) || 1) + ':' + Number(ref.trackNo)) || null;
+            }
+            if (!found || !found.recordingState || !found.recordingState.recording) return null;
+            if (selfRecId != null && found.recordingState.recording.id === selfRecId) return null;
+            return found;
         }
 
         const plans = [];
         for (const rt of rawTracks) {
-            const { tr, discNo, trackNo, recGid, matched, title, strippedBase, planIdx } = rt;
+            const { tr, discNo, trackNo, recGid, matched, title, versionInfo, strippedBase, planIdx } = rt;
             const planKey = recGid || (discNo + ':' + trackNo);
             const prev = prevByKey.get(planKey) || null;
+            const selfRecId = matched ? matched.recordingState.recording.id : null;
 
             const composers = normalizeRoleEntries(tr.composers, 'composer');
             const lyricists = normalizeRoleEntries(tr.lyricists, 'lyricist');
@@ -519,30 +936,167 @@
 
             let defaultExistingWorkId = null;
             if (existingWorks.length > 0) {
-                const wantTitle = normalizeTitleKey(title);
+                const wantTitle = normalizeTitleKey(strippedBase || title);
                 const exact = existingWorks.find((w) => normalizeTitleKey(w.name) === wantTitle);
                 defaultExistingWorkId = (exact || existingWorks[0]).id;
             }
 
+            // 1) 在 payload.tracks 中寻找同曲主曲（区分「无匹配」与「同名歧义」，歧义时禁止回落部分展开的编辑器）
             let reuseIndex = null;
-            if (existingWorks.length === 0 && strippedBase) {
-                const candidateBaseIdx = baseTrackIdxByTitle.get(normalizeTitleKey(strippedBase));
-                if (candidateBaseIdx != null && candidateBaseIdx !== planIdx) {
-                    reuseIndex = candidateBaseIdx;
+            let payloadWorkMatchAmbiguous = false;
+            if (existingWorks.length === 0) {
+                reuseIndex = resolvePlanIdxFromRef(tr.workReuseTarget, planIdx);
+                if (reuseIndex == null && !tr.workReuseTarget && strippedBase) {
+                    const rootLookup = lookupPlanIdx(nonDerivativeByTitle.get(normalizeTitleKey(strippedBase)), planIdx);
+                    if (rootLookup.status === 'unique') {
+                        reuseIndex = rootLookup.value;
+                    } else if (rootLookup.status === 'ambiguous') {
+                        payloadWorkMatchAmbiguous = true;
+                    } else {
+                        for (let k = versionInfo.intermediateBases.length - 1; k >= 0; k--) {
+                            const interLookup = lookupPlanIdx(
+                                nonKaraokeByTitle.get(normalizeTitleKey(versionInfo.intermediateBases[k])),
+                                planIdx
+                            );
+                            if (interLookup.status === 'unique') {
+                                reuseIndex = interLookup.value;
+                                break;
+                            }
+                            if (interLookup.status === 'ambiguous') {
+                                payloadWorkMatchAmbiguous = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
+
+            // 2) 若 payload.tracks 中无主曲且非歧义，兜底扫描当前 MB 编辑页 state.mediums 中已有唯一 Work 的同曲主轨
+            let editorReuseWork = null;
+            let editorMatchedBase = null;
+            if (reuseIndex == null && !payloadWorkMatchAmbiguous && strippedBase) {
+                if (tr.workReuseTarget) {
+                    editorMatchedBase = resolveEditorTrackFromRef(tr.workReuseTarget, selfRecId);
+                } else {
+                    const rootEditor = findUniqueEditorEntry(index.editorBaseByTitle.get(normalizeTitleKey(strippedBase)), selfRecId);
+                    if (rootEditor) {
+                        editorMatchedBase = rootEditor;
+                    } else {
+                        for (let k = versionInfo.intermediateBases.length - 1; k >= 0; k--) {
+                            const cand = findUniqueEditorEntry(
+                                index.editorNonKaraokeByTitle.get(normalizeTitleKey(versionInfo.intermediateBases[k])),
+                                selfRecId
+                            );
+                            if (cand) {
+                                editorMatchedBase = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (existingWorks.length === 0 && editorMatchedBase) {
+                    const baseWorks = getActiveRelatedWorks(editorMatchedBase.recordingState);
+                    let chosenWork = null;
+                    if (baseWorks.length === 1 && baseWorks[0].work) {
+                        chosenWork = baseWorks[0].work;
+                    } else if (baseWorks.length > 1) {
+                        // 主轨关联多个 Work（如串烧）时，仅在恰好唯一精确匹配剥离后曲名时采纳，否则拒绝盲选 baseWorks[0]
+                        const wantKey = normalizeTitleKey(strippedBase);
+                        const exactMatches = baseWorks.filter((ws) => ws.work && normalizeTitleKey(ws.work.name) === wantKey);
+                        if (exactMatches.length === 1) {
+                            chosenWork = exactMatches[0].work;
+                        }
+                    }
+                    if (chosenWork) {
+                        editorReuseWork = {
+                            id: chosenWork.id,
+                            name: chosenWork.name || ('Work #' + chosenWork.id),
+                            discNo: editorMatchedBase.discNo,
+                            trackNo: editorMatchedBase.trackNo,
+                            title: editorMatchedBase.title,
+                        };
+                    }
+                }
+            }
+
+            // 3) 确定默认演奏属性（karaoke / instrumental / live / partial / ''）
+            const payloadAttr = typeof tr.suggestedPerformanceAttribute === 'string'
+                ? tr.suggestedPerformanceAttribute.trim().toLowerCase()
+                : '';
+            let performanceAttr = VALID_PERF_ATTRS.has(payloadAttr)
+                ? payloadAttr
+                : (versionInfo.suggestedPerformanceAttr || '');
+            const isKaraokeLike = versionInfo.isKaraokeLike || payloadAttr === 'karaoke';
+            const isKaraokeTrack = isKaraokeLike || isExplicitKaraokeTitle(title);
+
+            // 4) 独立于初始属性解析精确同版本人声录音：
+            //    - karaoke 曲目仅用精确去 karaoke 后的 karaokeBase（复合后缀如 "(TV Size Instrumental)" 为 null，不猜配整曲）
+            //    - 非 karaoke 衍生曲仅在单一后缀（如 "Song (Piano Ver.)"）时才允许回落 strippedBase，叠加版本如 "Song (TV Size) (Piano Ver.)" 不猜配整曲
+            let karaokeSourceRec = null;
+            if (tr.karaokeRecordingTarget) {
+                const fromPayloadRef = resolveEditorTrackFromRef(tr.karaokeRecordingTarget, selfRecId);
+                if (fromPayloadRef) {
+                    karaokeSourceRec = {
+                        id: fromPayloadRef.recordingState.recording.id,
+                        discNo: fromPayloadRef.discNo,
+                        trackNo: fromPayloadRef.trackNo,
+                        title: fromPayloadRef.title,
+                    };
+                }
+            } else {
+                const exactVocalTitle = versionInfo.karaokeBase
+                    || (!versionInfo.isKaraokeLike && versionInfo.intermediateBases.length === 1 && strippedBase ? strippedBase : null);
+                if (exactVocalTitle) {
+                    const exactKey = normalizeTitleKey(exactVocalTitle);
+                    const candLookup = lookupPlanIdx(nonKaraokeByTitle.get(exactKey), planIdx);
+                    if (candLookup.status === 'unique') {
+                        const candRt = rawTracks[candLookup.value];
+                        if (candRt && candRt.matched && candRt.matched.recordingState.recording.id !== selfRecId) {
+                            karaokeSourceRec = {
+                                id: candRt.matched.recordingState.recording.id,
+                                discNo: candRt.discNo,
+                                trackNo: candRt.trackNo,
+                                title: candRt.title,
+                            };
+                        }
+                    } else if (candLookup.status === 'none') {
+                        // 仅在 payload 无匹配（非歧义）时才回落扫描编辑器
+                        const candEd = findUniqueEditorEntry(index.editorNonKaraokeByTitle.get(exactKey), selfRecId);
+                        if (candEd) {
+                            karaokeSourceRec = {
+                                id: candEd.recordingState.recording.id,
+                                discNo: candEd.discNo,
+                                trackNo: candEd.trackNo,
+                                title: candEd.title,
+                            };
+                        }
+                    }
+                }
+            }
+
+            // 5) 孤立伴奏 / 无可用 Work 目标保护：
+            //    只要是伴奏/卡拉OK曲目（含裸标题 "Original Karaoke" 及仅页面有原曲但原曲尚无 Work 的场景），
+            //    在无可用 Work 复用目标时绝不默认 CREATE 建带后缀的新 Work（仍保留编曲与合法伴奏录音关联）
+            const standaloneInstrumental = existingWorks.length === 0
+                && reuseIndex == null
+                && !editorReuseWork
+                && Boolean(isKaraokeTrack || tr.standaloneInstrumental === true);
 
             let workMode = 'SKIP';
             if (defaultExistingWorkId != null) {
                 workMode = 'EXISTING:' + defaultExistingWorkId;
             } else if (reuseIndex != null) {
                 workMode = 'REUSE:' + reuseIndex;
+            } else if (editorReuseWork != null) {
+                workMode = 'EXISTING_WORK:' + editorReuseWork.id;
+            } else if (standaloneInstrumental) {
+                workMode = 'SKIP';
             } else if (hasWorkRole) {
                 workMode = 'CREATE';
             }
 
-            // 如果是默认复用另一轨的同曲 Work，避免重复勾该轨的 Work 级词曲（编曲仍保留勾选）
-            if (workMode.startsWith('REUSE:')) {
+            // 复用 Work 或伴奏无目标跳过 Work 时，默认取消该轨的 Work 级词曲（编曲仍保留勾选）
+            if (workMode.startsWith('REUSE:') || workMode.startsWith('EXISTING_WORK:') || (standaloneInstrumental && workMode === 'SKIP')) {
                 for (const c of credits) {
                     if (c.role === 'composer' || c.role === 'lyricist') {
                         c.selected = false;
@@ -550,27 +1104,62 @@
                 }
             }
 
-            // 重新匹配时尽量保留用户既有勾选与未冲突的 Work 模式选择
+            let linkKaraokeRecording = Boolean(karaokeSourceRec && performanceAttr === 'karaoke');
+
+            // 检查已有 Work 关系是否缺少 karaoke 标记（即使已标 instrumental 也提示手动改为 karaoke，绝不篡改既有关系）
+            let existingMissingKaraokeHint = null;
+            if (existingWorks.length > 0 && isKaraokeTrack && matched
+                    && !hasPerformanceAttributeOnRecording(matched.recordingState, 'karaoke')) {
+                existingMissingKaraokeHint = hasPerformanceAttributeOnRecording(matched.recordingState, 'instrumental')
+                    ? 'instrumental'
+                    : 'missing';
+            }
+
+            // 仅保留用户显式手工覆写的选项；未手工改动过的默认值在重扫（如展开多碟盘面后）按最新状态重算
+            let userWorkModeOverride = false;
+            let userPerfAttrOverride = false;
+            let userKaraokeRecOverride = false;
+            const userCreditOverrides = new Set();
             if (prev) {
                 const prevCreditSel = new Map();
                 for (const pc of prev.credits) {
                     prevCreditSel.set(pc.role + '|' + (pc.mbid || pc.name), pc.selected);
                 }
+                const prevCreditOverrideSet = prev.userCreditOverrides instanceof Set ? prev.userCreditOverrides : null;
                 for (const c of credits) {
                     const ck = c.role + '|' + (c.mbid || c.name);
-                    if (prevCreditSel.has(ck) && c.mbid) {
+                    if (prevCreditOverrideSet && prevCreditOverrideSet.has(ck) && prevCreditSel.has(ck) && c.mbid) {
                         c.selected = Boolean(prevCreditSel.get(ck));
+                        userCreditOverrides.add(ck);
                     }
                 }
-                if (prev.workMode) {
+                if (prev.userWorkModeOverride && prev.workMode) {
                     if (prev.workMode.startsWith('EXISTING:')) {
                         const prevWorkId = Number(prev.workMode.slice(9));
                         if (existingWorks.some((w) => w.id === prevWorkId)) {
                             workMode = prev.workMode;
+                            userWorkModeOverride = true;
+                        }
+                    } else if (prev.workMode.startsWith('EXISTING_WORK:')) {
+                        const prevWorkId = Number(prev.workMode.slice(14));
+                        if (existingWorks.length === 0 && index.workById.has(prevWorkId)) {
+                            workMode = prev.workMode;
+                            userWorkModeOverride = true;
                         }
                     } else if (existingWorks.length === 0) {
                         workMode = prev.workMode;
+                        userWorkModeOverride = true;
                     }
+                }
+                if (prev.userPerfAttrOverride && typeof prev.performanceAttr === 'string'
+                        && (prev.performanceAttr === '' || VALID_PERF_ATTRS.has(prev.performanceAttr))) {
+                    performanceAttr = prev.performanceAttr;
+                    userPerfAttrOverride = true;
+                    linkKaraokeRecording = Boolean(karaokeSourceRec && performanceAttr === 'karaoke');
+                }
+                if (prev.userKaraokeRecOverride && typeof prev.linkKaraokeRecording === 'boolean' && karaokeSourceRec) {
+                    linkKaraokeRecording = prev.linkKaraokeRecording;
+                    userKaraokeRecOverride = true;
                 }
             }
 
@@ -589,7 +1178,18 @@
                 lyricsLanguage: trackLyricsLang,
                 matched,
                 existingWorks,
+                editorReuseWork,
                 workMode,
+                performanceAttr,
+                isKaraokeLike: isKaraokeTrack,
+                karaokeSourceRec,
+                linkKaraokeRecording,
+                standaloneInstrumental,
+                existingMissingKaraokeHint,
+                userWorkModeOverride,
+                userPerfAttrOverride,
+                userKaraokeRecOverride,
+                userCreditOverrides,
                 credits,
                 evidenceUrls: Array.isArray(tr.evidenceUrls) ? tr.evidenceUrls.map(safeHttpUrl).filter(Boolean) : [],
                 evidenceQuotes: Array.isArray(tr.evidenceQuotes) ? tr.evidenceQuotes.filter(Boolean).map(String) : [],
@@ -613,6 +1213,13 @@
                 recordingDbId: p.matched ? p.matched.recordingState.recording.id : null,
                 lyricsLanguage: p.lyricsLanguage,
                 workMode: p.workMode,
+                performanceAttr: p.performanceAttr || '',
+                karaokeSourceRecDbId: p.karaokeSourceRec ? p.karaokeSourceRec.id : null,
+                linkKaraokeRecording: Boolean(
+                    p.linkKaraokeRecording
+                    && p.karaokeSourceRec
+                    && (p.performanceAttr === 'karaoke' || (p.workMode.startsWith('EXISTING:') && p.isKaraokeLike))
+                ),
                 credits: p.credits.map((c) => ({
                     role: c.role,
                     mbid: c.mbid,
@@ -712,25 +1319,49 @@
                     }
                 }
                 if (trackHasCheckedWorkCredit) {
-                    if (p.workMode === 'CREATE' || p.workMode.startsWith('EXISTING:')) {
+                    if (p.workMode === 'CREATE' || p.workMode.startsWith('EXISTING:') || p.workMode.startsWith('EXISTING_WORK:')) {
                         baseHasCheckedWorkCredit.add(p.index);
                     } else if (p.workMode.startsWith('REUSE:')) {
-                        const targetIdx = Number(p.workMode.slice(6));
-                        if (!Number.isNaN(targetIdx)) {
-                            reuseTargetsWithCheckedWorkCredit.add(targetIdx);
+                        // 沿 REUSE 链传递追溯至根基准轨（防环）
+                        const visited = new Set([p.index]);
+                        let curIdx = Number(p.workMode.slice(6));
+                        while (!Number.isNaN(curIdx) && !visited.has(curIdx)) {
+                            visited.add(curIdx);
+                            reuseTargetsWithCheckedWorkCredit.add(curIdx);
+                            const nextPlan = planByIdx.get(curIdx);
+                            if (!nextPlan || !nextPlan.workMode.startsWith('REUSE:')) break;
+                            curIdx = Number(nextPlan.workMode.slice(6));
                         }
                     }
                 }
             }
 
-            const hasStandaloneReuseLink = plans.some((p) => {
-                if (p.recordingDbId == null || !p.workMode.startsWith('REUSE:')) return false;
-                const targetIdx = Number(p.workMode.slice(6));
-                const base = planByIdx.get(targetIdx);
-                return Boolean(base && base.recordingDbId != null && base.workMode.startsWith('EXISTING:'));
-            });
-            if (selectedCreditCount === 0 && !hasStandaloneReuseLink) {
-                onStatus('当前未勾选任何创作者关系。如曲目为「推测」状态，请核对出处后勾选或点击「全选（含推测）」。', 'warn');
+            function resolvesToExistingWorkTarget(startPlan) {
+                if (!startPlan || startPlan.recordingDbId == null) return false;
+                if (startPlan.workMode.startsWith('EXISTING_WORK:')) return true;
+                if (!startPlan.workMode.startsWith('REUSE:')) return false;
+                const visited = new Set([startPlan.index]);
+                let curIdx = Number(startPlan.workMode.slice(6));
+                while (!Number.isNaN(curIdx) && !visited.has(curIdx)) {
+                    visited.add(curIdx);
+                    const target = planByIdx.get(curIdx);
+                    if (!target) return false;
+                    if (target.workMode.startsWith('EXISTING_WORK:')) return true;
+                    if (target.workMode.startsWith('EXISTING:') && target.recordingDbId != null) return true;
+                    if (!target.workMode.startsWith('REUSE:')) return false;
+                    curIdx = Number(target.workMode.slice(6));
+                }
+                return false;
+            }
+            const hasStandaloneReuseLink = plans.some((p) => resolvesToExistingWorkTarget(p));
+            const hasStandaloneKaraokeRecLink = plans.some((p) => (
+                p.recordingDbId != null
+                && p.linkKaraokeRecording
+                && p.karaokeSourceRecDbId != null
+                && p.karaokeSourceRecDbId !== p.recordingDbId
+            ));
+            if (selectedCreditCount === 0 && !hasStandaloneReuseLink && !hasStandaloneKaraokeRecLink) {
+                onStatus('当前未勾选任何创作者或伴奏关联关系。如曲目为「推测」状态，请核对出处后勾选或点击「全选（含推测）」。', 'warn');
                 return { noop: true };
             }
 
@@ -816,8 +1447,10 @@
                 await waitForState((st) => st.selectedRecordings && st.selectedRecordings.size === 0, 1500);
             }
 
-            // 4. 解析每首曲目绑定的目标 Work，并处理 REUSE 共享 Work
+            // 4. 先与曲目顺序无关地解析所有共享 Work 依赖链，再统一派发 REUSE / EXISTING_WORK 共享 Work 关系
             let liveIndex = getEditorTrackIndex();
+            let skippedExistingCount = 0;
+            const missingWarnings = new Set();
             const resolvedWorkByPlanIdx = new Map();
             for (const p of plans) {
                 if (p.recordingDbId == null) continue;
@@ -834,24 +1467,52 @@
                     if (activeWorks.length > 0) {
                         resolvedWorkByPlanIdx.set(p.index, activeWorks[0].work);
                     }
+                } else if (p.workMode.startsWith('EXISTING_WORK:')) {
+                    const wantWorkId = Number(p.workMode.slice(14));
+                    const w = liveIndex.workById.get(wantWorkId) || null;
+                    if (w) resolvedWorkByPlanIdx.set(p.index, w);
                 }
+            }
+            for (let iter = 0; iter < plans.length; iter++) {
+                let progressed = false;
+                for (const p of plans) {
+                    if (p.recordingDbId == null || !p.workMode.startsWith('REUSE:') || resolvedWorkByPlanIdx.has(p.index)) {
+                        continue;
+                    }
+                    const targetIdx = Number(p.workMode.slice(6));
+                    const targetWork = resolvedWorkByPlanIdx.get(targetIdx) || null;
+                    if (targetWork) {
+                        resolvedWorkByPlanIdx.set(p.index, targetWork);
+                        progressed = true;
+                    }
+                }
+                if (!progressed) break;
             }
 
             const reusePairsToVerify = [];
             const dispatchedPerfDedup = new Set();
             for (const p of plans) {
-                if (p.recordingDbId == null || !p.workMode.startsWith('REUSE:')) continue;
-                const targetIdx = Number(p.workMode.slice(6));
-                const targetWork = resolvedWorkByPlanIdx.get(targetIdx);
+                if (p.recordingDbId == null) continue;
+                if (!p.workMode.startsWith('REUSE:') && !p.workMode.startsWith('EXISTING_WORK:')) {
+                    continue;
+                }
+                const targetWork = resolvedWorkByPlanIdx.get(p.index) || null;
                 if (!targetWork) continue;
                 const live = liveIndex.byRecordingId.get(p.recordingDbId);
                 if (!live) continue;
-                resolvedWorkByPlanIdx.set(p.index, targetWork);
                 if (findActiveRelatedWorkById(live.recordingState, targetWork.id)) {
+                    skippedExistingCount++;
                     continue;
                 }
                 const perfKey = p.recordingDbId + ':' + targetWork.id;
                 if (dispatchedPerfDedup.has(perfKey)) {
+                    skippedExistingCount++;
+                    continue;
+                }
+                const attrRes = buildLinkAttributesTree(p.performanceAttr);
+                if (attrRes.missingAttr) {
+                    // 所选演奏属性未在当前页面加载时跳过写入，避免插入无属性关系导致后续重跑被查重跳过
+                    missingWarnings.add('演奏属性 "' + attrRes.missingAttr + '" 未在当前页面加载，已跳过该轨 Work 关联以防写入无属性关系');
                     continue;
                 }
                 dispatchedPerfDedup.add(perfKey);
@@ -867,7 +1528,7 @@
                         _lineage: ['MusicAutoTagger userscript reuse-work'],
                         _original: null,
                         _status: REL_STATUS_ADD,
-                        attributes: mb.tree.empty,
+                        attributes: attrRes.tree,
                         begin_date: null,
                         editsPending: false,
                         end_date: null,
@@ -902,24 +1563,105 @@
                 }
             }
 
-            // 5. 对已有数据库 Work 预先补全其懒加载关系，确保查重准确
-            const loadedRawRelsByWorkId = new Map();
-            const uniqueWorks = new Map();
-            for (const w of resolvedWorkByPlanIdx.values()) {
-                if (w && !uniqueWorks.has(w.id)) uniqueWorks.set(w.id, w);
+            // 4b. 写入配对伴奏的 recording -> recording karaoke 关系（entity0 = 原版人声，entity1 = 伴奏）
+            const karaokeRecLt = findKaraokeRecordingLinkType();
+            const karaokeRecPairsToVerify = [];
+            const dispatchedRecRecDedup = new Set();
+            for (const p of plans) {
+                if (p.recordingDbId == null || !p.linkKaraokeRecording) continue;
+                if (p.karaokeSourceRecDbId == null || p.karaokeSourceRecDbId === p.recordingDbId) continue;
+                if (!karaokeRecLt) {
+                    missingWarnings.add('recording-recording karaoke 关系类型未在当前页面加载');
+                    continue;
+                }
+                const vocalLive = liveIndex.byRecordingId.get(p.karaokeSourceRecDbId);
+                const karaokeLive = liveIndex.byRecordingId.get(p.recordingDbId);
+                if (!vocalLive || !karaokeLive) continue;
+                const recRecKey = p.karaokeSourceRecDbId + ':' + p.recordingDbId;
+                if (dispatchedRecRecDedup.has(recRecKey)) {
+                    skippedExistingCount++;
+                    continue;
+                }
+                if (hasExistingRecordingRelationship(vocalLive.recordingState, karaokeLive.recordingState, karaokeRecLt.id)) {
+                    skippedExistingCount++;
+                    dispatchedRecRecDedup.add(recRecKey);
+                    continue;
+                }
+                dispatchedRecRecDedup.add(recRecKey);
+                const vocalRec = vocalLive.recordingState.recording;
+                const karaokeRec = karaokeLive.recordingState.recording;
+                dispatch({
+                    type: 'update-relationship-state',
+                    sourceEntity: karaokeRec,
+                    batchSelectionCount: undefined,
+                    creditsToChangeForSource: '',
+                    creditsToChangeForTarget: '',
+                    oldRelationshipState: null,
+                    newRelationshipState: {
+                        _lineage: ['MusicAutoTagger userscript karaoke-recording'],
+                        _original: null,
+                        _status: REL_STATUS_ADD,
+                        attributes: mb.tree.empty,
+                        begin_date: null,
+                        editsPending: false,
+                        end_date: null,
+                        ended: false,
+                        entity0: vocalRec,
+                        entity0_credit: '',
+                        entity1: karaokeRec,
+                        entity1_credit: '',
+                        id: mb.relationshipEditor.getRelationshipStateId(null),
+                        linkOrder: 0,
+                        linkTypeID: karaokeRecLt.id,
+                    },
+                });
+                karaokeRecPairsToVerify.push({ vocalRecId: vocalRec.id, karaokeRecId: karaokeRec.id });
             }
-            for (const w of uniqueWorks.values()) {
-                if (w.id > 0 && !w._fromBatchCreateWorksDialog && !Array.isArray(w.relationships) && isValidUuid(w.gid)) {
-                    onStatus('正在校验已有 Work 的既有关系…', 'info');
-                    const rels = await ensureExistingWorkRelationshipsLoaded(w);
-                    loadedRawRelsByWorkId.set(w.id, rels);
+
+            let linkedKaraokeRecCount = 0;
+            if (karaokeRecPairsToVerify.length > 0 && karaokeRecLt) {
+                await waitForState((st) => {
+                    const idx = getEditorTrackIndex(st);
+                    return karaokeRecPairsToVerify.every((pair) => {
+                        const vEntry = idx.byRecordingId.get(pair.vocalRecId);
+                        const kEntry = idx.byRecordingId.get(pair.karaokeRecId);
+                        return Boolean(
+                            vEntry && kEntry
+                            && hasExistingRecordingRelationship(vEntry.recordingState, kEntry.recordingState, karaokeRecLt.id)
+                        );
+                    });
+                }, 2500);
+                liveIndex = getEditorTrackIndex();
+                for (const pair of karaokeRecPairsToVerify) {
+                    const vEntry = liveIndex.byRecordingId.get(pair.vocalRecId);
+                    const kEntry = liveIndex.byRecordingId.get(pair.karaokeRecId);
+                    if (vEntry && kEntry
+                            && hasExistingRecordingRelationship(vEntry.recordingState, kEntry.recordingState, karaokeRecLt.id)) {
+                        linkedKaraokeRecCount++;
+                    }
+                }
+            }
+
+            // 5. 仅在存在待写入 Work 级词曲关系时，对已有数据库 Work 预先补全其懒加载关系以确保查重准确
+            const loadedRawRelsByWorkId = new Map();
+            const hasAnySelectedWorkCredit = baseHasCheckedWorkCredit.size > 0 || reuseTargetsWithCheckedWorkCredit.size > 0;
+            if (hasAnySelectedWorkCredit) {
+                const uniqueWorks = new Map();
+                for (const w of resolvedWorkByPlanIdx.values()) {
+                    if (w && !uniqueWorks.has(w.id)) uniqueWorks.set(w.id, w);
+                }
+                for (const w of uniqueWorks.values()) {
+                    if (w.id > 0 && !w._fromBatchCreateWorksDialog && !Array.isArray(w.relationships) && isValidUuid(w.gid)) {
+                        onStatus('正在校验已有 Work 的既有关系…', 'info');
+                        const rels = await ensureExistingWorkRelationshipsLoaded(w);
+                        loadedRawRelsByWorkId.set(w.id, rels);
+                    }
                 }
             }
             liveIndex = getEditorTrackIndex();
 
             // 6. 逐条写入作曲 / 作词（挂 Work）与编曲（挂 Recording），两类均做轮内与既有去重
             const plannedDispatches = [];
-            let skippedExistingCount = 0;
             const appliedPlans = [];
             const dispatchedWorkDedup = new Set();
             const dispatchedRecordingDedup = new Set();
@@ -1062,7 +1804,8 @@
             }
 
             // 7. 写入 Edit Note（保留用户已手写内容）
-            if (snapshot.fillEditNote && (verifiedAddedRelCount > 0 || createdWorkCount > 0 || linkedReuseCount > 0)) {
+            if (snapshot.fillEditNote
+                    && (verifiedAddedRelCount > 0 || createdWorkCount > 0 || linkedReuseCount > 0 || linkedKaraokeRecCount > 0)) {
                 const generatedNote = buildCombinedEditNote(appliedPlans.length ? appliedPlans : plans);
                 const existingNote = String(
                     (mb.relationshipEditor.state.editNoteField && mb.relationshipEditor.state.editNoteField.value) || ''
@@ -1078,14 +1821,17 @@
                 noop: false,
                 createdWorkCount,
                 linkedReuseCount,
+                linkedKaraokeRecCount,
                 addedRelCount: verifiedAddedRelCount,
                 skippedExistingCount,
+                warnings: Array.from(missingWarnings),
             };
+            const warnSuffix = missingWarnings.size > 0 ? ('（提示：' + Array.from(missingWarnings).join('；') + '）') : '';
             onStatus(
-                '预填完成：新建 ' + createdWorkCount + ' 个 Work，复用关联 ' + linkedReuseCount + ' 条，确认新增 ' +
-                verifiedAddedRelCount + ' 条词曲编关系，跳过 ' + skippedExistingCount +
-                ' 条已有关系。请核对页面绿底变更无误后，手动点击底部 Enter edit 提交！',
-                'ok'
+                '预填完成：新建 ' + createdWorkCount + ' 个 Work，复用 Work ' + linkedReuseCount + ' 条，伴奏录音关系 ' +
+                linkedKaraokeRecCount + ' 条，确认新增 ' + verifiedAddedRelCount + ' 条词曲编关系，跳过 ' + skippedExistingCount +
+                ' 条已有关系。请核对页面绿底变更无误后，手动点击底部 Enter edit 提交！' + warnSuffix,
+                missingWarnings.size > 0 ? 'warn' : 'ok'
             );
             return summary;
         } finally {
@@ -1322,10 +2068,13 @@
                     text: '仅选已核验',
                     onClick: () => {
                         for (const p of trackPlans) {
-                            const isReuse = p.workMode.startsWith('REUSE:');
+                            const skipWorkCredits = p.workMode.startsWith('REUSE:')
+                                || p.workMode.startsWith('EXISTING_WORK:')
+                                || (p.standaloneInstrumental && p.workMode === 'SKIP');
                             for (const c of p.credits) {
                                 c.selected = Boolean(c.mbid) && !c.needsVerification
-                                    && !(isReuse && (c.role === 'composer' || c.role === 'lyricist'));
+                                    && !(skipWorkCredits && (c.role === 'composer' || c.role === 'lyricist'));
+                                p.userCreditOverrides.add(c.role + '|' + (c.mbid || c.name));
                             }
                         }
                         renderPlans(false);
@@ -1338,10 +2087,13 @@
                     text: '全选（含推测，请复核出处）',
                     onClick: () => {
                         for (const p of trackPlans) {
-                            const isReuse = p.workMode.startsWith('REUSE:');
+                            const skipWorkCredits = p.workMode.startsWith('REUSE:')
+                                || p.workMode.startsWith('EXISTING_WORK:')
+                                || (p.standaloneInstrumental && p.workMode === 'SKIP');
                             for (const c of p.credits) {
                                 c.selected = Boolean(c.mbid)
-                                    && !(isReuse && (c.role === 'composer' || c.role === 'lyricist'));
+                                    && !(skipWorkCredits && (c.role === 'composer' || c.role === 'lyricist'));
+                                p.userCreditOverrides.add(c.role + '|' + (c.mbid || c.name));
                             }
                         }
                         renderPlans(false);
@@ -1354,7 +2106,10 @@
                     text: '全部取消',
                     onClick: () => {
                         for (const p of trackPlans) {
-                            for (const c of p.credits) c.selected = false;
+                            for (const c of p.credits) {
+                                c.selected = false;
+                                p.userCreditOverrides.add(c.role + '|' + (c.mbid || c.name));
+                            }
                         }
                         renderPlans(false);
                     },
@@ -1409,7 +2164,9 @@
                     disabled: !p.matched || isApplying,
                     onChange: (ev) => {
                         p.workMode = ev.target.value;
-                        if (p.workMode.startsWith('REUSE:')) {
+                        p.userWorkModeOverride = true;
+                        if (p.workMode.startsWith('REUSE:') || p.workMode.startsWith('EXISTING_WORK:')
+                                || (p.standaloneInstrumental && p.workMode === 'SKIP')) {
                             for (const c of p.credits) {
                                 if (c.role === 'composer' || c.role === 'lyricist') c.selected = false;
                             }
@@ -1427,8 +2184,18 @@
                     workSelect.appendChild(el('option', { value: 'SKIP', text: '跳过 Work（仅编曲）' }));
                 } else {
                     workSelect.appendChild(el('option', { value: 'CREATE', text: '新建 Work (Song)' + (p.lyricsLanguage ? ' [' + p.lyricsLanguage + ']' : '') }));
+                    if (p.editorReuseWork) {
+                        workSelect.appendChild(el('option', {
+                            value: 'EXISTING_WORK:' + p.editorReuseWork.id,
+                            text: '复用页面 ' + p.editorReuseWork.discNo + '-' + p.editorReuseWork.trackNo + ' 已有 Work: ' + p.editorReuseWork.name,
+                        }));
+                    }
                     for (const other of trackPlans) {
-                        if (other.index !== p.index && other.matched && other.workMode !== 'SKIP' && !other.workMode.startsWith('REUSE:')) {
+                        const isSelectedTarget = p.workMode === ('REUSE:' + other.index);
+                        if (other.index !== p.index && other.matched && (isSelectedTarget || (
+                                other.workMode !== 'SKIP'
+                                && !other.workMode.startsWith('REUSE:')
+                                && !other.workMode.startsWith('EXISTING_WORK:')))) {
                             workSelect.appendChild(el('option', {
                                 value: 'REUSE:' + other.index,
                                 text: '复用 ' + other.discNo + '-' + other.trackNo + ' 的 Work',
@@ -1439,6 +2206,31 @@
                 }
                 workSelect.value = p.workMode;
 
+                const workControls = [workSelect];
+                if (p.workMode.startsWith('REUSE:') || p.workMode.startsWith('EXISTING_WORK:')) {
+                    const attrSelect = el('select', {
+                        style: { fontSize: '12px', padding: '2px 6px', borderRadius: '4px', border: '1px solid #cbd5e1' },
+                        disabled: !p.matched || isApplying,
+                        onChange: (ev) => {
+                            p.performanceAttr = ev.target.value;
+                            p.userPerfAttrOverride = true;
+                            p.userKaraokeRecOverride = false;
+                            if (p.karaokeSourceRec) {
+                                p.linkKaraokeRecording = (p.performanceAttr === 'karaoke');
+                            }
+                            renderPlans(false);
+                        },
+                    }, [
+                        el('option', { value: '', text: '属性: 无' }),
+                        el('option', { value: 'karaoke', text: '属性: karaoke (伴奏)' }),
+                        el('option', { value: 'instrumental', text: '属性: instrumental (纯器乐)' }),
+                        el('option', { value: 'live', text: '属性: live (现场)' }),
+                        el('option', { value: 'partial', text: '属性: partial (节选)' }),
+                    ]);
+                    attrSelect.value = p.performanceAttr || '';
+                    workControls.push(attrSelect);
+                }
+
                 const creditNodes = [];
                 for (const c of p.credits) {
                     const chk = el('input', {
@@ -1447,6 +2239,7 @@
                         disabled: !p.matched || !c.mbid || isApplying,
                         onChange: (ev) => {
                             c.selected = Boolean(ev.target.checked);
+                            p.userCreditOverrides.add(c.role + '|' + (c.mbid || c.name));
                             const counts = countSelections();
                             setStatus(
                                 '已勾选 ' + (counts.verifiedChecked + counts.probableChecked) + ' 条关系（已核验 ' +
@@ -1500,12 +2293,54 @@
                             ' ',
                             matchBadge,
                         ]),
-                        workSelect,
+                        el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } }, workControls),
                     ]),
+                ];
+
+                const showKaraokeRecOption = Boolean(
+                    p.karaokeSourceRec
+                    && (p.performanceAttr === 'karaoke' || (p.workMode.startsWith('EXISTING:') && p.isKaraokeLike))
+                );
+                if (showKaraokeRecOption) {
+                    trackCardChildren.push(el('label', {
+                        style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: '#1e40af' },
+                    }, [
+                        el('input', {
+                            type: 'checkbox',
+                            checked: p.linkKaraokeRecording,
+                            disabled: !p.matched || isApplying,
+                            onChange: (ev) => {
+                                p.linkKaraokeRecording = Boolean(ev.target.checked);
+                                p.userKaraokeRecOverride = true;
+                            },
+                        }),
+                        '关联 karaoke version of → ' + p.karaokeSourceRec.discNo + '-' + p.karaokeSourceRec.trackNo + ' ' + p.karaokeSourceRec.title,
+                    ]));
+                }
+
+                if (p.standaloneInstrumental && p.workMode === 'SKIP') {
+                    trackCardChildren.push(el('div', {}, [
+                        el('span', {
+                            className: 'mat-pill warn',
+                            text: '当前无可用原曲 Work 复用目标，已默认跳过新建 Work（请在 MB 手动绑定已有原曲 Work，避免新建带伴奏后缀的重复 Work）',
+                        }),
+                    ]));
+                } else if (p.existingMissingKaraokeHint) {
+                    trackCardChildren.push(el('div', {}, [
+                        el('span', {
+                            className: 'mat-pill warn',
+                            text: p.existingMissingKaraokeHint === 'instrumental'
+                                ? '提示：该伴奏轨已有 Work 关联标为 instrumental 而非 karaoke，按 MB 规范建议在页面手动改为 karaoke（助手不篡改已有关系）'
+                                : '提示：该伴奏轨已有 Work 关联未标 karaoke 属性，请按需在 MB 页面手动补充（助手不篡改已有关系）',
+                        }),
+                    ]));
+                }
+
+                trackCardChildren.push(
                     creditNodes.length
                         ? el('div', { className: 'mat-credits' }, creditNodes)
-                        : el('div', { style: { fontSize: '12px', color: '#64748b' }, text: '本轨无可用词曲编数据' }),
-                ];
+                        : el('div', { style: { fontSize: '12px', color: '#64748b' }, text: (p.workMode.startsWith('REUSE:') || p.workMode.startsWith('EXISTING_WORK:')) ? '本轨将直接复用上述主曲 Work，无需重复录入词曲' : '本轨无可用词曲编数据' })
+                );
 
                 if (p.evidenceUrls.length || p.evidenceQuotes.length) {
                     const evChildren = [];
@@ -1690,7 +2525,9 @@
     if (typeof globalThis !== 'undefined' && globalThis.__MAT_ENABLE_TEST_HOOKS__ === true) {
         globalThis.__MAT_WORKS_HELPER_TEST__ = {
             parsePayloadText,
+            analyzeTrackVersion,
             stripVersionSuffix,
+            buildLinkAttributesTree,
             buildTrackPlans,
             snapshotPlansForRun,
             applySnapshotToEditor,

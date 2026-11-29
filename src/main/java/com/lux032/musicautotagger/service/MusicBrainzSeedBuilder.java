@@ -2,6 +2,7 @@ package com.lux032.musicautotagger.service;
 
 import com.lux032.musicautotagger.model.MbContributionItem;
 import com.lux032.musicautotagger.util.OutboundUrlValidator;
+import com.lux032.musicautotagger.util.TrackVersionSuffixSupport;
 
 import java.net.InetAddress;
 import java.net.URI;
@@ -45,8 +46,6 @@ public final class MusicBrainzSeedBuilder {
         "kashinavi.com", "petitlyrics.com", "mojim.com", "utaten.com",
         "musixmatch.com", "azlyrics.com", "lyrics.com", "metrolyrics.com", "songlyrics.com");
     private static final Pattern COMPOSITE_LABEL_SPLIT = Pattern.compile("\\s+[/|]\\s+");
-    private static final Pattern INSTRUMENTAL_TITLE_PATTERN = Pattern.compile(
-        "(?i)(?:\\b(?:instrumental|inst\\.?|off\\s*vocal|karaoke|minus\\s*one|backing\\s*track)\\b|カラオケ|インスト)");
 
     private MusicBrainzSeedBuilder() { }
 
@@ -599,7 +598,7 @@ public final class MusicBrainzSeedBuilder {
     public static String inferTrackLyricsLanguage(MbContributionItem.ContributionTrack track) {
         if (track == null) return null;
         String title = track.getTitle() == null ? "" : track.getTitle();
-        if (INSTRUMENTAL_TITLE_PATTERN.matcher(title).find()) {
+        if (TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(title)) {
             return null;
         }
         boolean hasLyricist = track.getLyricists() != null && !track.getLyricists().isEmpty()

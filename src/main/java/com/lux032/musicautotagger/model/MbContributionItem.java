@@ -249,6 +249,8 @@ public class MbContributionItem {
         private String mbMissingRoles;
         /** 是否已执行过 LLM 联网补全（单曲补全合并到整专卡片时区分未检索音轨）。 */
         private boolean enriched;
+        /** MusicBrainz 远端该录音是否已存在 performance -> Work 关联（null 表示旧数据未记录）。 */
+        private Boolean mbHasWorkLink;
         /** 用户在工作台手工清空某角色（用于本地写回显式清除标签）。 */
         private boolean clearComposer;
         private boolean clearLyricist;

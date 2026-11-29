@@ -21,6 +21,7 @@ import com.lux032.musicautotagger.config.MusicConfig;
 import com.lux032.musicautotagger.model.MusicMetadata;
 import com.lux032.musicautotagger.util.I18nUtil;
 import com.lux032.musicautotagger.util.MbMissingCreditsEvaluator;
+import com.lux032.musicautotagger.util.TrackVersionSuffixSupport;
 
 import java.io.IOException;
 import java.net.URLEncoder;
@@ -457,7 +458,8 @@ public class MusicBrainzClient {
         List<String> lyricistIds,
         List<String> arrangerIds,
         boolean relationsEvaluated,
-        String mbMissingCredits
+        String mbMissingCredits,
+        Boolean hasWorkLink
     ) {
         public ReleaseTrackDetail {
             artists = artists == null ? List.of() : List.copyOf(artists);
@@ -472,10 +474,23 @@ public class MusicBrainzClient {
         public ReleaseTrackDetail(int discNo, int trackNo, String number, String trackId,
                                   String recordingId, String title, long lengthMs,
                                   String artistDisplay, List<String> artists,
+                                  String artistCreditJson, String artistId, String artistSort,
+                                  List<String> composers, List<String> lyricists, List<String> arrangers,
+                                  List<String> composerIds, List<String> lyricistIds, List<String> arrangerIds,
+                                  boolean relationsEvaluated, String mbMissingCredits) {
+            this(discNo, trackNo, number, trackId, recordingId, title, lengthMs,
+                artistDisplay, artists, artistCreditJson, artistId, artistSort,
+                composers, lyricists, arrangers, composerIds, lyricistIds, arrangerIds,
+                relationsEvaluated, mbMissingCredits, null);
+        }
+
+        public ReleaseTrackDetail(int discNo, int trackNo, String number, String trackId,
+                                  String recordingId, String title, long lengthMs,
+                                  String artistDisplay, List<String> artists,
                                   String artistCreditJson, String artistId, String artistSort) {
             this(discNo, trackNo, number, trackId, recordingId, title, lengthMs,
                 artistDisplay, artists, artistCreditJson, artistId, artistSort,
-                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), false, null);
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), false, null, null);
         }
     }
 
@@ -754,9 +769,10 @@ public class MusicBrainzClient {
                         String tCreditJson = encodeArtistCredit(trCredits, tArtistDisplay);
                         String tArtistId = joinArtistValues(trCredits, "id");
                         String tArtistSort = joinArtistValues(trCredits, "sort-name");
-                        ParsedCreatorCredits parsedCredits = extractCreatorCredits(rec);
+                        ParsedCreatorCredits parsedCredits = extractCreatorCredits(rec, trackTitle);
                         String mbMissing = parsedCredits.relationsPresent()
                             ? MbMissingCreditsEvaluator.evaluate(recordingId, trackTitle,
+                                parsedCredits.instrumentalPerformance() || parsedCredits.titleInstrumental(),
                                 parsedCredits.composers(), parsedCredits.lyricists(), parsedCredits.arrangers())
                             : null;
                         trackList.add(new ReleaseTrackDetail(
@@ -765,7 +781,8 @@ public class MusicBrainzClient {
                             blankToNull(tArtistDisplay), tArtists, tCreditJson, tArtistId, tArtistSort,
                             parsedCredits.composers(), parsedCredits.lyricists(), parsedCredits.arrangers(),
                             parsedCredits.composerIds(), parsedCredits.lyricistIds(), parsedCredits.arrangerIds(),
-                            parsedCredits.relationsPresent(), mbMissing));
+                            parsedCredits.relationsPresent(), mbMissing,
+                            parsedCredits.relationsPresent() ? Boolean.valueOf(parsedCredits.hasWorkLink()) : null));
                     }
                 }
                 int tc = m.path("track-count").asInt(trackList.size());
@@ -2218,17 +2235,78 @@ public class MusicBrainzClient {
         List<String> composerIds,
         List<String> lyricistIds,
         List<String> arrangerIds,
-        boolean relationsPresent
+        boolean relationsPresent,
+        boolean instrumentalPerformance,
+        boolean titleInstrumental,
+        boolean hasWorkLink
     ) { }
 
-    private ParsedCreatorCredits extractCreatorCredits(JsonNode recording) {
+    private static final String KARAOKE_ATTR_GID = "3d984f6e-bbe2-4620-9425-5f32e945b60d";
+    private static final String INSTRUMENTAL_ATTR_GID = "c031ed4f-c9bb-4394-8cf5-e8ce4db512ae";
+
+    private static boolean isWorkPerformanceRelation(JsonNode relation) {
+        if (relation == null || !relation.isObject()) {
+            return false;
+        }
+        String type = relation.path("type").asText("").trim().toLowerCase(Locale.ROOT);
+        if (!"performance".equals(type)) {
+            return false;
+        }
+        String targetType = relation.path("target-type").asText("").trim().toLowerCase(Locale.ROOT);
+        return targetType.isEmpty() || "work".equals(targetType) || relation.path("work").isObject();
+    }
+
+    private static boolean isInstrumentalPerformanceRelation(JsonNode relation) {
+        if (relation == null || !relation.isObject()) {
+            return false;
+        }
+        JsonNode attrs = relation.path("attributes");
+        if (attrs.isArray()) {
+            for (JsonNode a : attrs) {
+                String v = a.asText("").trim().toLowerCase(Locale.ROOT);
+                if ("karaoke".equals(v) || "instrumental".equals(v)) {
+                    return true;
+                }
+            }
+        }
+        JsonNode attrIds = relation.path("attribute-ids");
+        if (attrIds.isObject()) {
+            var it = attrIds.fields();
+            while (it.hasNext()) {
+                var e = it.next();
+                String k = e.getKey() == null ? "" : e.getKey().trim().toLowerCase(Locale.ROOT);
+                String v = e.getValue() == null ? "" : e.getValue().asText("").trim().toLowerCase(Locale.ROOT);
+                if ("karaoke".equals(k) || "instrumental".equals(k)
+                        || KARAOKE_ATTR_GID.equals(v) || INSTRUMENTAL_ATTR_GID.equals(v)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private ParsedCreatorCredits extractCreatorCredits(JsonNode recording, String... titleHints) {
         if (recording == null || recording.isMissingNode()) {
-            return new ParsedCreatorCredits(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), false);
+            return new ParsedCreatorCredits(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), false, false, false, false);
         }
         JsonNode relations = recording.path("relations");
         if (!relations.isArray()) {
-            return new ParsedCreatorCredits(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), false);
+            return new ParsedCreatorCredits(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), false, false, false, false);
         }
+
+        // 同时检查 recording 标题与所有外部传入标题（如 release-track 标题），任一命中伴奏/纯器乐即生效
+        boolean titleInstrumental = TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(
+            blankToNull(recording.path("title").asText(null)));
+        if (!titleInstrumental && titleHints != null) {
+            for (String hint : titleHints) {
+                if (TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(blankToNull(hint))) {
+                    titleInstrumental = true;
+                    break;
+                }
+            }
+        }
+        boolean anyInstrumentalPerformance = false;
+        boolean hasWorkLink = false;
 
         Map<String, String> composers = new LinkedHashMap<>();
         Map<String, String> lyricists = new LinkedHashMap<>();
@@ -2240,12 +2318,26 @@ public class MusicBrainzClient {
             collectCredit(relation, ARRANGER_RELATION_TYPES, arrangers);
             cacheCreatorRelationArtist(relation);
 
-            // 从 work 关系中提取
+            // 先检测 performance 关系本身是否存在 Work 关联及 karaoke/instrumental 属性（即使未内嵌 work.relations）
+            boolean isWorkRel = isWorkPerformanceRelation(relation);
+            if (isWorkRel) {
+                hasWorkLink = true;
+            }
+            boolean relInstrumental = isWorkRel && isInstrumentalPerformanceRelation(relation);
+            if (relInstrumental) {
+                anyInstrumentalPerformance = true;
+            }
+
+            // 从 work 关系中提取；若该 performance 关系带 karaoke/instrumental 属性或曲目标题为伴奏/纯器乐，
+            // 仍提取作曲（含 writer 的作曲侧）与编曲，但跳过继承 Work 级作词人
             JsonNode workRelations = relation.path("work").path("relations");
             if (workRelations.isArray()) {
+                boolean suppressWorkLyricists = titleInstrumental || relInstrumental;
                 for (JsonNode workRel : workRelations) {
                     collectCredit(workRel, COMPOSER_RELATION_TYPES, composers);
-                    collectCredit(workRel, LYRICIST_RELATION_TYPES, lyricists);
+                    if (!suppressWorkLyricists) {
+                        collectCredit(workRel, LYRICIST_RELATION_TYPES, lyricists);
+                    }
                     collectCredit(workRel, ARRANGER_RELATION_TYPES, arrangers);
                     cacheCreatorRelationArtist(workRel);
                 }
@@ -2259,7 +2351,10 @@ public class MusicBrainzClient {
             composers.isEmpty() ? List.of() : nonNullList(alignedCreatorIds(composers)),
             lyricists.isEmpty() ? List.of() : nonNullList(alignedCreatorIds(lyricists)),
             arrangers.isEmpty() ? List.of() : nonNullList(alignedCreatorIds(arrangers)),
-            true
+            true,
+            anyInstrumentalPerformance,
+            titleInstrumental,
+            hasWorkLink
         );
     }
 
@@ -2273,8 +2368,16 @@ public class MusicBrainzClient {
      * 避免旧实现用 {@code String.contains} 把「Ann」误判为已存在于「Anna」中而漏掉创作人。
      */
     void parseCreatorCredits(JsonNode recording, MusicMetadata metadata) {
+        parseCreatorCredits(recording, metadata, null);
+    }
+
+    void parseCreatorCredits(JsonNode recording, MusicMetadata metadata, String extraTitleHint) {
         try {
-            ParsedCreatorCredits parsed = extractCreatorCredits(recording);
+            String title = metadata.getTitle();
+            if (title == null || title.isBlank()) {
+                title = blankToNull(recording.path("title").asText(null));
+            }
+            ParsedCreatorCredits parsed = extractCreatorCredits(recording, title, extraTitleHint);
             if (!parsed.relationsPresent()) {
                 return;
             }
@@ -2302,12 +2405,9 @@ public class MusicBrainzClient {
             if (recId == null || recId.isBlank()) {
                 recId = blankToNull(recording.path("id").asText(null));
             }
-            String title = metadata.getTitle();
-            if (title == null || title.isBlank()) {
-                title = blankToNull(recording.path("title").asText(null));
-            }
             metadata.setMbMissingCredits(MbMissingCreditsEvaluator.evaluate(
-                recId, title, parsed.composers(), parsed.lyricists(), parsed.arrangers()));
+                recId, title, parsed.instrumentalPerformance() || parsed.titleInstrumental(),
+                parsed.composers(), parsed.lyricists(), parsed.arrangers()));
         } catch (Exception e) {
             log.warn("解析作曲/作词/编曲信息失败", e);
         }
@@ -3261,7 +3361,7 @@ public class MusicBrainzClient {
         String releaseTrackTitle = blankToNull(track.path("title").asText(null));
         String recTitle = blankToNull(matchedRecording.path("title").asText(null));
         metadata.setTitle(recTitle != null ? recTitle : (releaseTrackTitle != null ? releaseTrackTitle : ""));
-        parseCreatorCredits(matchedRecording, metadata);
+        parseCreatorCredits(matchedRecording, metadata, releaseTrackTitle);
         if (metadata.getMbMissingCredits() != null && releaseTrackTitle != null) {
             metadata.setMbMissingCredits(
                 MbMissingCreditsEvaluator.applyInstrumentalExemption(metadata.getMbMissingCredits(), releaseTrackTitle));

@@ -38,10 +38,15 @@ public final class MbMissingCreditsEvaluator {
 
     public static String evaluate(String recordingId, String trackTitle,
                                   boolean hasComposer, boolean hasLyricist, boolean hasArranger) {
+        return evaluate(recordingId, trackTitle, false, hasComposer, hasLyricist, hasArranger);
+    }
+
+    public static String evaluate(String recordingId, String trackTitle, boolean instrumentalPerformance,
+                                  boolean hasComposer, boolean hasLyricist, boolean hasArranger) {
         if (MusicBrainzArtistCache.normalizeValidMbid(recordingId) == null) {
             return null;
         }
-        boolean instrumental = isInstrumentalTitle(trackTitle);
+        boolean instrumental = instrumentalPerformance || isInstrumentalTitle(trackTitle);
         List<String> missing = new ArrayList<>(3);
         if (!hasComposer) {
             missing.add(ROLE_COMPOSER);
@@ -57,7 +62,12 @@ public final class MbMissingCreditsEvaluator {
 
     public static String evaluate(String recordingId, String trackTitle,
                                   List<String> composers, List<String> lyricists, List<String> arrangers) {
-        return evaluate(recordingId, trackTitle,
+        return evaluate(recordingId, trackTitle, false, composers, lyricists, arrangers);
+    }
+
+    public static String evaluate(String recordingId, String trackTitle, boolean instrumentalPerformance,
+                                  List<String> composers, List<String> lyricists, List<String> arrangers) {
+        return evaluate(recordingId, trackTitle, instrumentalPerformance,
             hasAnyNonBlank(composers), hasAnyNonBlank(lyricists), hasAnyNonBlank(arrangers));
     }
 

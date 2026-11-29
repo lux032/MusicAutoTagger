@@ -787,13 +787,47 @@
     function renderWorksPanel(detail, hintKey) {
         const wg = detail.worksGuide || {};
         const worksTracks = Array.isArray(wg.tracks) ? wg.tracks : [];
+        const draftTracks = (detail && detail.item && detail.item.draft && Array.isArray(detail.item.draft.tracks))
+            ? detail.item.draft.tracks : [];
+        const isEnrichment = !!(detail && detail.item && detail.item.kind === 'CREDITS_ENRICHMENT');
+        const draftTrackByPos = new Map();
+        draftTracks.forEach(dt => {
+            if (dt) draftTrackByPos.set((dt.discNo || 1) + ':' + (dt.trackNo || 0), dt);
+        });
         const relEditHref = safeExternalUrl(wg.editRelationshipsUrl);
-        const worksHtml = (wg.hasAnyCredits && worksTracks.length) ? worksTracks.map((tr, idx) => {
+        const renderedTracks = worksTracks.length ? worksTracks.map((tr, idx) => {
             const recHref = tr.recordingId ? ('https://musicbrainz.org/recording/' + encodeURIComponent(tr.recordingId)) : null;
             const roleRows = collectTrackRoleRows(tr);
-            if (!roleRows.length) return '';
+            const dt = draftTrackByPos.get((tr.discNo || 1) + ':' + (tr.trackNo || 0));
+            const trackHasWorkLinkOnMb = isEnrichment && dt && dt.mbHasWorkLink === true;
+            const trackMissingWorkLink = dt && dt.mbHasWorkLink === false;
+            const trackAlreadyCompleteOnMb = isEnrichment && dt && dt.mbMissingRoles === 'NONE' && !trackMissingWorkLink;
+            const showWorkReuseGuidance = !!(tr.workReuseTarget && !trackHasWorkLinkOnMb && !trackAlreadyCompleteOnMb);
+            const hasStandaloneWarn = !!(tr.standaloneInstrumental && !trackHasWorkLinkOnMb && !trackAlreadyCompleteOnMb);
+            if (!roleRows.length && !showWorkReuseGuidance && !hasStandaloneWarn) return '';
             const evUrls = Array.isArray(tr.evidenceUrls) ? tr.evidenceUrls.map(safeExternalUrl).filter(Boolean) : [];
             const evQuotes = Array.isArray(tr.evidenceQuotes) ? tr.evidenceQuotes.filter(Boolean) : [];
+            let guidanceHtml = '';
+            if (showWorkReuseGuidance) {
+                const basePos = (tr.workReuseTarget.discNo || 1) + '-' + (tr.workReuseTarget.trackNo || 0);
+                const reuseMsg = tr.suggestedPerformanceAttribute
+                    ? tf('contrib.step3.works.reuse.attr', basePos, tr.workReuseTarget.title || '', tr.suggestedPerformanceAttribute)
+                    : tf('contrib.step3.works.reuse.plain', basePos, tr.workReuseTarget.title || '');
+                const recTarget = tr.suggestKaraokeRecordingLink && tr.karaokeRecordingTarget ? tr.karaokeRecordingTarget : null;
+                const recTargetPos = recTarget ? ((recTarget.discNo || 1) + '-' + (recTarget.trackNo || 0) + ' ' + (recTarget.title || '')) : '';
+                guidanceHtml = `
+                    <div class="works-credit-row" style="margin-bottom:4px;flex-wrap:wrap;gap:6px;">
+                        <span class="pill info">${esc(reuseMsg)}</span>
+                        ${recTarget ? `<span class="pill">${esc(tf('contrib.step3.works.karaoke.rec', recTargetPos))}</span>` : ''}
+                    </div>
+                `;
+            } else if (hasStandaloneWarn) {
+                guidanceHtml = `
+                    <div class="works-credit-row" style="margin-bottom:4px;">
+                        <span class="pill warn">${esc(t('contrib.step3.works.standalone.warn'))}</span>
+                    </div>
+                `;
+            }
             return `
                 <div class="works-track">
                     <div class="works-track-head">
@@ -804,26 +838,29 @@
                         </div>
                         ${tr.suggestedEditNote ? `<button type="button" class="btn plain sm btn-copy-edit-note" data-idx="${idx}">${esc(t('contrib.act.copy.edit.note'))}</button>` : ''}
                     </div>
+                    ${guidanceHtml}
                     <div class="works-credit-list">
-                        ${roleRows.map(({ role, person: cr }) => {
+                        ${roleRows.length ? roleRows.map(({ role, person: cr }) => {
                             const artHref = safeExternalUrl(cr.artistUrl);
                             const roleLabel = t('contrib.step3.works.role.' + role, role);
                             const badgeCls = cr.needsVerification ? 'warn' : 'ok';
                             const badgeTxt = cr.needsVerification
                                 ? t('contrib.step3.works.badge.probable')
                                 : t('contrib.step3.works.badge.verified');
+                            const sharedWorkRole = !!(showWorkReuseGuidance && (role === 'composer' || role === 'lyricist'));
                             return `
-                                <div class="works-credit-row">
+                                <div class="works-credit-row"${sharedWorkRole ? ' style="opacity:0.72;"' : ''}>
                                     <span class="role-tag">${esc(roleLabel)}</span>
                                     ${artHref
                                         ? `<a href="${esc(artHref)}" target="_blank" rel="noopener noreferrer"><strong>${esc(cr.canonicalName || cr.cleanName)}</strong></a><button type="button" class="btn plain sm btn-copy-artist-url" data-url="${esc(artHref)}" style="height:20px;padding:0 6px;font-size:11px;">${esc(t('contrib.act.copy.url'))}</button>`
                                         : `<strong>${esc(cr.cleanName || '')}</strong>`}
+                                    ${sharedWorkRole ? `<span class="pill info">${esc(t('contrib.step3.works.role.shared.note'))}</span>` : ''}
                                     ${cr.suggestedCreditedAs ? `<span class="pill">${esc(tf('contrib.step3.works.creditedAs', cr.suggestedCreditedAs))}</span>` : ''}
                                     ${cr.affiliationNote ? `<span class="pill info">${esc(tf('contrib.step3.works.affiliation', cr.affiliationNote))}</span>` : ''}
                                     <span class="pill ${badgeCls}">${esc(badgeTxt)}</span>
                                 </div>
                             `;
-                        }).join('')}
+                        }).join('') : (showWorkReuseGuidance ? `<div class="hint-text" style="margin:2px 0 0;">${esc(t('contrib.step3.works.reuse.only.note'))}</div>` : '')}
                     </div>
                     ${(evUrls.length || evQuotes.length) ? `
                         <div class="works-evidence">
@@ -833,7 +870,8 @@
                     ` : ''}
                 </div>
             `;
-        }).filter(Boolean).join('') : `<div class="hint-text">${esc(t('contrib.step3.works.empty'))}</div>`;
+        }).filter(Boolean).join('') : '';
+        const worksHtml = renderedTracks || `<div class="hint-text">${esc(t('contrib.step3.works.empty'))}</div>`;
 
         return `
             <div class="sub-panel">
@@ -1414,6 +1452,12 @@
             creditedAs: cr.suggestedCreditedAs || '',
             needsVerification: !!cr.needsVerification
         }));
+        const mapReuseRef = (ref) => ref ? ({
+            discNo: ref.discNo || 1,
+            trackNo: ref.trackNo || 0,
+            title: ref.title || '',
+            recordingId: ref.recordingId || null
+        }) : null;
         return {
             v: 1,
             source: 'MusicAutoTagger',
@@ -1425,6 +1469,12 @@
                 title: tr.title || '',
                 recordingId: tr.recordingId || null,
                 lyricsLanguage: tr.lyricsLanguage || null,
+                versionKind: tr.versionKind || null,
+                suggestedPerformanceAttribute: tr.suggestedPerformanceAttribute || null,
+                workReuseTarget: mapReuseRef(tr.workReuseTarget),
+                karaokeRecordingTarget: mapReuseRef(tr.karaokeRecordingTarget),
+                suggestKaraokeRecordingLink: !!tr.suggestKaraokeRecordingLink,
+                standaloneInstrumental: !!tr.standaloneInstrumental,
                 composers: mapRole(tr.composers),
                 lyricists: mapRole(tr.lyricists),
                 arrangers: mapRole(tr.arrangers),

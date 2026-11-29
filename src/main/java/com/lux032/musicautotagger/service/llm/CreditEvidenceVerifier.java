@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.lux032.musicautotagger.model.ReviewItem;
 import com.lux032.musicautotagger.util.MetadataUtils;
+import com.lux032.musicautotagger.util.TrackVersionSuffixSupport;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
@@ -32,10 +33,6 @@ public final class CreditEvidenceVerifier {
     public static final int MAX_EVIDENCE_PER_FIELD = 3;
     private static final double SYNDICATION_JACCARD_THRESHOLD = 0.65;
     private static final int FULL_PAGE_SYNDICATION_SAMPLE_CHARS = 2000;
-
-    private static final Pattern INSTRUMENTAL_PATTERN = Pattern.compile(
-        "(?i)(?<![a-z0-9])(instrumental|inst\\.?|off\\s*-?\\s*vocal|offvocal|karaoke)(?![a-z0-9])|インスト|伴奏|純音楽|纯音乐"
-    );
 
     private static final Pattern ALT_VERSION_PATTERN = Pattern.compile(
         "(?i)(?<![a-z0-9])(remix|latin|acoustic|live|unplugged|rework|tv\\s*anime|tv\\s*size|short\\s*ver|piano\\s*ver|orchestra|ballad\\s*ver|version|ver\\.)(?![a-z0-9])|リミックス|アレンジ|弾き語り"
@@ -584,7 +581,8 @@ public final class CreditEvidenceVerifier {
 
     public static boolean isInstrumentalTrack(String title, String versionType) {
         return "instrumental".equalsIgnoreCase(versionType)
-            || (title != null && INSTRUMENTAL_PATTERN.matcher(title).find());
+            || "karaoke".equalsIgnoreCase(versionType)
+            || TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(title);
     }
 
     public static boolean isAltVersionTrack(String title, String versionType) {

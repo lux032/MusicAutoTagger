@@ -1,6 +1,7 @@
 package com.lux032.musicautotagger.service;
 
 import com.lux032.musicautotagger.model.MbContributionItem;
+import com.lux032.musicautotagger.util.TrackVersionSuffixSupport;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -46,6 +47,13 @@ public final class MusicBrainzCreditSanitizer {
         boolean needsVerification
     ) { }
 
+    public record WorkReuseTarget(
+        int discNo,
+        int trackNo,
+        String title,
+        String recordingId
+    ) { }
+
     public record TrackWorksGuide(
         int discNo,
         int trackNo,
@@ -57,7 +65,13 @@ public final class MusicBrainzCreditSanitizer {
         List<SanitizedCreditPerson> arrangers,
         List<String> evidenceUrls,
         List<String> evidenceQuotes,
-        String suggestedEditNote
+        String suggestedEditNote,
+        String versionKind,
+        WorkReuseTarget workReuseTarget,
+        WorkReuseTarget karaokeRecordingTarget,
+        String suggestedPerformanceAttribute,
+        boolean suggestKaraokeRecordingLink,
+        boolean standaloneInstrumental
     ) { }
 
     public record WorksGuide(
@@ -213,11 +227,93 @@ public final class MusicBrainzCreditSanitizer {
         List<TrackWorksGuide> guides = new ArrayList<>();
         boolean anyCredits = false;
         List<MbContributionItem.ContributionTrack> tracks = item.getDraft().getTracks();
-        if (tracks != null) {
+        if (tracks != null && !tracks.isEmpty()) {
+            // Pass 1: 预先分析全部曲目后缀并建立同专辑主曲索引（支持衍生/伴奏轨出现在原曲之前或之后）
+            record TrackScan(
+                MbContributionItem.ContributionTrack track,
+                int disc,
+                int pos,
+                String recId,
+                TrackVersionSuffixSupport.ParsedVersion parsed,
+                WorkReuseTarget ref
+            ) { }
+            List<TrackScan> scans = new ArrayList<>(tracks.size());
+            Map<String, List<Integer>> nonDerivativeByTitle = new java.util.HashMap<>();
+            Map<String, List<Integer>> nonKaraokeByTitle = new java.util.HashMap<>();
             for (MbContributionItem.ContributionTrack tr : tracks) {
                 if (tr == null) continue;
                 int disc = tr.getDiscNo() > 0 ? tr.getDiscNo() : 1;
                 int pos = tr.getTrackNo();
+                String recId = recByKey.getOrDefault(disc + ":" + pos,
+                    MusicBrainzArtistCache.normalizeValidMbid(tr.getExistingRecordingId()));
+                TrackVersionSuffixSupport.ParsedVersion parsed = TrackVersionSuffixSupport.analyze(tr.getTitle());
+                WorkReuseTarget ref = new WorkReuseTarget(disc, pos, tr.getTitle(), recId);
+                int idx = scans.size();
+                scans.add(new TrackScan(tr, disc, pos, recId, parsed, ref));
+
+                String titleKey = TrackVersionSuffixSupport.normalizeTitleKey(tr.getTitle());
+                if (!titleKey.isEmpty()) {
+                    boolean isInstOrKaraoke = parsed.isInstrumentalOrKaraoke()
+                        || TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(tr.getTitle());
+                    if (!parsed.hasDerivativeSuffix() && !isInstOrKaraoke) {
+                        nonDerivativeByTitle.computeIfAbsent(titleKey, k -> new ArrayList<>()).add(idx);
+                    }
+                    if (!isInstOrKaraoke) {
+                        nonKaraokeByTitle.computeIfAbsent(titleKey, k -> new ArrayList<>()).add(idx);
+                    }
+                }
+            }
+
+            // Pass 2: 结合主曲复用关系与远端缺失门控构造每轨补录指引
+            for (int idx = 0; idx < scans.size(); idx++) {
+                TrackScan scan = scans.get(idx);
+                MbContributionItem.ContributionTrack tr = scan.track();
+                int disc = scan.disc();
+                int pos = scan.pos();
+                String recId = scan.recId();
+                TrackVersionSuffixSupport.ParsedVersion parsed = scan.parsed();
+
+                WorkReuseTarget workReuseTarget = null;
+                WorkReuseTarget karaokeRecordingTarget = null;
+                if (parsed.hasDerivativeSuffix()) {
+                    String rootKey = TrackVersionSuffixSupport.normalizeTitleKey(parsed.strippedBaseTitle());
+                    Integer baseIdx = findUniqueMatchIndex(nonDerivativeByTitle.get(rootKey), idx, scans);
+                    if (baseIdx == null) {
+                        List<String> intermediates = parsed.intermediateBases();
+                        for (int k = intermediates.size() - 1; k >= 0; k--) {
+                            Integer candIdx = findUniqueMatchIndex(
+                                nonKaraokeByTitle.get(TrackVersionSuffixSupport.normalizeTitleKey(intermediates.get(k))),
+                                idx, scans);
+                            if (candIdx != null) {
+                                baseIdx = candIdx;
+                                break;
+                            }
+                        }
+                    }
+                    if (baseIdx != null) {
+                        workReuseTarget = scans.get(baseIdx).ref();
+                    }
+                }
+
+                String suggestedPerformanceAttribute = parsed.suggestedPerformanceAttribute();
+                // recording-recording karaoke 仅精确配对仅去除 karaoke 后缀后的唯一同版本人声录音，
+                // 绝不把 TV Size 伴奏盲配到完整版人声录音，也不在同名多轨歧义时猜配
+                if (parsed.karaokeBaseTitle() != null) {
+                    String kBaseKey = TrackVersionSuffixSupport.normalizeTitleKey(parsed.karaokeBaseTitle());
+                    Integer candIdx = findUniqueMatchIndex(nonKaraokeByTitle.get(kBaseKey), idx, scans);
+                    if (candIdx != null) {
+                        karaokeRecordingTarget = scans.get(candIdx).ref();
+                    }
+                }
+                boolean suggestKaraokeRecordingLink = "karaoke".equals(suggestedPerformanceAttribute)
+                    && karaokeRecordingTarget != null;
+                boolean isKaraokeTrack = parsed.isKaraokeLike()
+                    || TrackVersionSuffixSupport.isExplicitKaraokeTitle(tr.getTitle());
+                boolean standaloneInstrumental = workReuseTarget == null && isKaraokeTrack;
+                String versionKind = parsed.primaryKind() == TrackVersionSuffixSupport.VersionKind.NONE
+                    ? (isKaraokeTrack ? TrackVersionSuffixSupport.VersionKind.KARAOKE.name() : null)
+                    : parsed.primaryKind().name();
+
                 List<SanitizedCreditPerson> composers = sanitizeRoleList(tr.getComposers(), tr.getComposerSource(), mbids);
                 List<SanitizedCreditPerson> lyricists = sanitizeRoleList(tr.getLyricists(), tr.getLyricistSource(), mbids);
                 List<SanitizedCreditPerson> arrangers = sanitizeRoleList(tr.getArrangers(), tr.getArrangerSource(), mbids);
@@ -230,11 +326,15 @@ public final class MusicBrainzCreditSanitizer {
                     arrangers = isRoleMissingOnMb(tr.getMbExistingArrangers(), tr.getMbMissingRoles(), 'A')
                         ? filterAlreadyOnMusicBrainz(arrangers, tr.getMbExistingArrangers(), mbids) : List.of();
                 }
-                if (!composers.isEmpty() || !lyricists.isEmpty() || !arrangers.isEmpty()) {
+                boolean missingWorkLinkOnMb = tr.getMbHasWorkLink() != null
+                    ? !tr.getMbHasWorkLink()
+                    : isRoleMissingOnMb(tr.getMbExistingComposers(), tr.getMbMissingRoles(), 'C');
+                boolean needsStandaloneWorkReuse = item.isCreditsEnrichment()
+                    && workReuseTarget != null
+                    && missingWorkLinkOnMb;
+                if (!composers.isEmpty() || !lyricists.isEmpty() || !arrangers.isEmpty() || needsStandaloneWorkReuse) {
                     anyCredits = true;
                 }
-                String recId = recByKey.getOrDefault(disc + ":" + pos,
-                    MusicBrainzArtistCache.normalizeValidMbid(tr.getExistingRecordingId()));
 
                 // 仅汇总实际展示角色的证据，绝不混入已排除冲突字段的引文或 URL
                 Set<String> urlSet = new LinkedHashSet<>();
@@ -265,10 +365,28 @@ public final class MusicBrainzCreditSanitizer {
                 String note = buildTrackEditNote(composers, lyricists, arrangers, urls, quotes);
                 String lyricsLanguage = MusicBrainzSeedBuilder.inferTrackLyricsLanguage(tr);
                 guides.add(new TrackWorksGuide(
-                    disc, pos, tr.getTitle(), recId, lyricsLanguage, composers, lyricists, arrangers, urls, quotes, note));
+                    disc, pos, tr.getTitle(), recId, lyricsLanguage, composers, lyricists, arrangers, urls, quotes, note,
+                    versionKind, workReuseTarget, karaokeRecordingTarget, suggestedPerformanceAttribute,
+                    suggestKaraokeRecordingLink, standaloneInstrumental));
             }
         }
         return new WorksGuide(releaseId, editUrl, List.copyOf(guides), anyCredits);
+    }
+
+    private static <T> Integer findUniqueMatchIndex(List<Integer> candidates, int selfIdx, List<T> allScans) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        Integer matched = null;
+        for (Integer idx : candidates) {
+            if (idx == null || idx == selfIdx) continue;
+            if (matched != null) {
+                // 同名存在多个不同音轨候选，拒绝猜测
+                return null;
+            }
+            matched = idx;
+        }
+        return matched;
     }
 
     private static boolean isRoleMissingOnMb(List<String> mbExisting, String mbMissingRoles, char roleCode) {
