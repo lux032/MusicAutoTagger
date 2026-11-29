@@ -185,6 +185,105 @@ public class OnlineEntityMbidResolver {
         return new ResolutionSummary(results, lookupBudgetUsed[0], interrupted);
     }
 
+    /**
+     * 针对已有 MusicBrainz Release 的幕后人员补录场景，集中使用本专辑查询预算解析创作者（作曲/作词/编曲）的
+     * Artist MBID（含联网结果、冲突候选与本地线索创作者），复用完整三层漏斗与封闭式 LLM 同名消歧。
+     */
+    public ResolutionSummary resolveCreatorsForRelease(
+            ReviewItem.OnlineCandidate contextCandidate,
+            Map<String, Set<String>> creatorRolesByDisplayName,
+            Map<String, WebPageFetcher.FetchedPage> fetchedPages,
+            Map<String, WebSearchClient.Citation> citationPool,
+            MusicConfig.OnlineMbidSettings settingsSnapshot,
+            ProgressCallback progress) {
+        MusicConfig.OnlineMbidSettings settings = settingsSnapshot != null
+            ? settingsSnapshot
+            : (config != null ? config.getOnlineMbidSettings() : MusicConfig.OnlineMbidSettings.defaults());
+        if (creatorRolesByDisplayName == null || creatorRolesByDisplayName.isEmpty() || !settings.resolveEnabled()) {
+            return new ResolutionSummary(Map.of(), 0, false);
+        }
+
+        Map<String, PersonTarget> byKey = new LinkedHashMap<>();
+        int[] orderSeq = new int[] { 0 };
+        for (Map.Entry<String, Set<String>> entry : creatorRolesByDisplayName.entrySet()) {
+            String rawName = entry.getKey();
+            Set<String> roles = entry.getValue();
+            if (rawName == null || rawName.isBlank()) continue;
+            if (roles == null || roles.isEmpty()) {
+                addTarget(byKey, rawName, "composer", 3, orderSeq);
+            } else {
+                for (String r : roles) {
+                    if (r != null && !r.isBlank()) {
+                        addTarget(byKey, rawName, r, 3, orderSeq);
+                    }
+                }
+            }
+        }
+        if (byKey.isEmpty()) {
+            return new ResolutionSummary(Map.of(), 0, false);
+        }
+
+        List<PersonTarget> targets = new ArrayList<>(byKey.values());
+        targets.sort(Comparator
+            .comparingInt((PersonTarget t) -> t.priorityBucket)
+            .thenComparing(Comparator.comparingInt((PersonTarget t) -> t.frequency).reversed())
+            .thenComparingInt(t -> t.order));
+
+        int maxLookups = settings.maxLookupsPerAlbum();
+        boolean llmDisambiguateEnabled = settings.llmDisambiguateEnabled();
+        List<String> allPeopleNames = new ArrayList<>();
+        if (contextCandidate != null) {
+            if (contextCandidate.getAlbumArtist() != null && !contextCandidate.getAlbumArtist().isBlank()) {
+                allPeopleNames.add(contextCandidate.getAlbumArtist().trim());
+            } else if (contextCandidate.getArtist() != null && !contextCandidate.getArtist().isBlank()) {
+                allPeopleNames.add(contextCandidate.getArtist().trim());
+            }
+        }
+        for (PersonTarget t : targets) {
+            allPeopleNames.add(t.displayName);
+        }
+
+        List<String> preferredRegions = config == null || config.getReleaseCountryPriority() == null
+            ? List.of() : List.copyOf(config.getReleaseCountryPriority());
+        Map<String, PageLinkRef> sessionLinks = collectCandidateScopedMbLinks(contextCandidate, fetchedPages, citationPool);
+        Map<String, Optional<MusicBrainzClient.ArtistMatch>> verifiedLinkCache = new LinkedHashMap<>();
+        Map<String, ReviewItem.EntityMbidResolution> results = new LinkedHashMap<>();
+        int[] lookupBudgetUsed = new int[] { 0 };
+        boolean interrupted = false;
+
+        for (int i = 0; i < targets.size(); i++) {
+            PersonTarget target = targets.get(i);
+            if (Thread.currentThread().isInterrupted()) {
+                interrupted = true;
+                markRemainingSkipped(targets, i, results, "搜索已取消，未继续查询");
+                break;
+            }
+            if (progress != null) {
+                try {
+                    progress.onProgress(i + 1, targets.size(), target.displayName);
+                } catch (Exception ignored) {
+                }
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                interrupted = true;
+                markRemainingSkipped(targets, i, results, "搜索已取消，未继续查询");
+                break;
+            }
+            try {
+                ReviewItem.EntityMbidResolution resolved = resolveSinglePerson(
+                    target, contextCandidate, preferredRegions, allPeopleNames,
+                    sessionLinks, verifiedLinkCache, lookupBudgetUsed, maxLookups, llmDisambiguateEnabled);
+                results.put(target.normalizedKey, resolved);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                interrupted = true;
+                markRemainingSkipped(targets, i, results, "搜索已取消，未继续查询");
+                break;
+            }
+        }
+        return new ResolutionSummary(results, lookupBudgetUsed[0], interrupted);
+    }
+
     private ReviewItem.EntityMbidResolution resolveSinglePerson(
             PersonTarget target,
             ReviewItem.OnlineCandidate candidate,

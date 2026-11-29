@@ -127,6 +127,7 @@
             case 'ROUND2_NATIVE_SEARCH': return t('sq.stage.ROUND2_NATIVE_SEARCH');
             case 'ROUND2_NATIVE_RETRY': return tf('sq.stage.ROUND2_NATIVE_RETRY', cur || 1, cit || 1);
             case 'ROUND2_MATCHING': return t('sq.stage.ROUND2_MATCHING');
+            case 'MB_CREDITS_FETCH_MB': return t('sq.stage.MB_CREDITS_FETCH_MB');
             case 'CREDITS_ALBUM_SEARCH': return tf('sq.stage.CREDITS_ALBUM_SEARCH', cur || 1, tot || 1, cit);
             case 'CREDITS_FETCHING': return tf('sq.stage.CREDITS_FETCHING', cur || 1, tot || 1);
             case 'CREDITS_GAP_FILL': return tf('sq.stage.CREDITS_GAP_FILL', cur || 1, tot || 1);
@@ -145,6 +146,11 @@
 
     function shortStage(task) {
         if (!task) return '';
+        if (isMbCreditsOrigin(task.origin)) {
+            if (task.stageCode === 'MB_CREDITS_FETCH_MB') return t('sq.short.mb.fetch');
+            if (task.stageCode === 'RESOLVING_MBIDS') return t('sq.short.mbids');
+            return t('sq.short.credits.search');
+        }
         if (isCoverOrigin(task.origin)) {
             switch (task.stageCode) {
                 case 'COVER_LOCAL_CHECK': return t('sq.short.cover.local');
@@ -177,6 +183,10 @@
         return origin === 'MISSING_COVER_AUTO' || origin === 'MISSING_COVER_MANUAL';
     }
 
+    function isMbCreditsOrigin(origin) {
+        return origin === 'MB_CREDITS_ENRICH';
+    }
+
     function isCoverTarget(task, reviewKind) {
         if (reviewKind === 'COVER_MISSING') return true;
         if (!task) return false;
@@ -187,6 +197,17 @@
         if (!task) return '';
         const sec = elapsedSeconds(task);
         if (task.status === 'SUCCEEDED') {
+            if (isMbCreditsOrigin(task.origin)) {
+                if (task.alreadyCompleteInMb) {
+                    return tf('sq.result.mb.credits.complete', sec);
+                }
+                const found = Number(task.candidateCount) || 0;
+                const targeted = Number(task.fileCount) || 0;
+                if (found > 0) {
+                    return tf('sq.result.mb.credits.done', found, Math.max(targeted, found), sec);
+                }
+                return tf('sq.result.mb.credits.none_found', targeted, sec);
+            }
             if (isCoverOrigin(task.origin)) {
                 return tf('sq.result.covers.found', task.candidateCount || 0, sec);
             }
@@ -291,13 +312,21 @@
         const taskId = btn.dataset.taskId;
         const reviewId = btn.dataset.reviewId;
         const reviewKind = btn.dataset.reviewKind;
+        const contribId = btn.dataset.contribId;
         if (act === 'open-drawer') { openDrawer(taskId || null); return; }
+        if (act === 'goto-contrib' && contribId) { navigateContribution(contribId, taskId); return; }
         if (act === 'goto-review' && reviewId) { navigateReview(reviewId, taskId, reviewKind); return; }
         if (act === 'prioritize' && taskId) { prioritize(taskId); return; }
         if (act === 'cancel' && taskId) { cancel(taskId); return; }
         if (act === 'retry' && taskId) { retry(taskId); return; }
         if (act === 'clear-queued') { clearQueued(); return; }
         if (act === 'clear-finished') { clearFinished(); return; }
+    }
+
+    function navigateContribution(contributionId, taskId) {
+        if (taskId) markRead(taskId);
+        closeDrawer();
+        location.href = 'contributions.html?id=' + encodeURIComponent(contributionId);
     }
 
     function navigateReview(reviewItemId, taskId, reviewKind) {
@@ -404,8 +433,14 @@
                     unreadDone.length ? `<span class="sq-pill ok">${esc(tf('sq.bar.chip.ok', unreadDone.length))}</span>` : '',
                     failed.length ? `<span class="sq-pill fail">${esc(tf('sq.bar.chip.fail', failed.length))}</span>` : ''
                 ].join('');
-                const quickBtn = !running.length && unreadDone.length && unreadDone[0].reviewItemId
-                    ? `<button type="button" class="btn soft sm" data-sq-act="goto-review" data-review-id="${esc(unreadDone[0].reviewItemId)}" data-review-kind="${esc(unreadDone[0].reviewKind || '')}" data-task-id="${esc(unreadDone[0].id)}">${esc(t('sq.bar.goto.latest'))}</button>` : '';
+                let quickBtn = '';
+                if (!running.length && unreadDone.length) {
+                    if (unreadDone[0].contributionId) {
+                        quickBtn = `<button type="button" class="btn soft sm" data-sq-act="goto-contrib" data-contrib-id="${esc(unreadDone[0].contributionId)}" data-task-id="${esc(unreadDone[0].id)}">${esc(t('sq.bar.goto.contrib'))}</button>`;
+                    } else if (unreadDone[0].reviewItemId) {
+                        quickBtn = `<button type="button" class="btn soft sm" data-sq-act="goto-review" data-review-id="${esc(unreadDone[0].reviewItemId)}" data-review-kind="${esc(unreadDone[0].reviewKind || '')}" data-task-id="${esc(unreadDone[0].id)}">${esc(t('sq.bar.goto.latest'))}</button>`;
+                    }
+                }
 
                 bar.className = cls;
                 bar.innerHTML = `<div class="gtb-lead">${leadHtml}</div>
@@ -489,6 +524,8 @@
                 </div>
                 <div class="sq-task-meta">${esc(resultSummary(task))}</div>
                 <div class="sq-task-foot">
+                    ${(isOk || (task.status === 'CANCELLED' && task.round1Saved)) && task.contributionId
+                        ? `<button type="button" class="btn soft xs" data-sq-act="goto-contrib" data-contrib-id="${esc(task.contributionId)}" data-task-id="${esc(task.id)}">${esc(t('sq.act.goto.contrib'))}</button>` : ''}
                     ${(isOk || (task.status === 'CANCELLED' && task.round1Saved)) && task.reviewItemId
                         ? `<button type="button" class="btn soft xs" data-sq-act="goto-review" data-review-id="${esc(task.reviewItemId)}" data-review-kind="${esc(task.reviewKind || '')}" data-task-id="${esc(task.id)}">${esc(gotoLabel)}</button>` : ''}
                     ${isFail || task.status === 'CANCELLED'
@@ -670,6 +707,15 @@
         return res;
     }
 
+    async function enqueueMbCredits(payload) {
+        const res = await request('/api/search-queue/enqueue-mb-credits', {
+            method: 'POST',
+            body: JSON.stringify(payload || {})
+        });
+        await refresh();
+        return res;
+    }
+
     async function prioritize(taskId) {
         try {
             await request('/api/search-queue/prioritize', { method: 'POST', body: JSON.stringify({ taskId }) });
@@ -754,6 +800,7 @@
         providerLabel,
         enqueueReview,
         enqueueRecovery,
+        enqueueMbCredits,
         prioritize,
         cancel,
         retry,

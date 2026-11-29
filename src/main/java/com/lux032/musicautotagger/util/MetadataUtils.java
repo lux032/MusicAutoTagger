@@ -390,6 +390,8 @@ public class MetadataUtils {
             log.warn("指纹结果缺少源文件中的版本标识，保留源标题和曲序: {} (识别为: {})",
                 sourceMetadata.getTitle(), merged.getTitle());
             merged.setTitle(sourceMetadata.getTitle());
+            merged.setMbMissingCredits(
+                MbMissingCreditsEvaluator.applyInstrumentalExemption(merged.getMbMissingCredits(), merged.getTitle()));
             if (sourceMetadata.getTrackNo() != null && !sourceMetadata.getTrackNo().isEmpty()) {
                 merged.setTrackNo(sourceMetadata.getTrackNo());
             }
@@ -441,6 +443,10 @@ public class MetadataUtils {
             && from.getGenres() != null && !from.getGenres().isEmpty()) {
             target.setGenres(from.getGenres());
         }
+        if (target.getMbMissingCredits() == null && from.getMbMissingCredits() != null) {
+            target.setMbMissingCredits(
+                MbMissingCreditsEvaluator.applyInstrumentalExemption(from.getMbMissingCredits(), target.getTitle()));
+        }
         return target;
     }
 
@@ -471,6 +477,10 @@ public class MetadataUtils {
         }
         if (from.getGenres() != null && !from.getGenres().isEmpty()) {
             target.setGenres(from.getGenres());
+        }
+        if (target.getMbMissingCredits() == null && from.getMbMissingCredits() != null) {
+            target.setMbMissingCredits(
+                MbMissingCreditsEvaluator.applyInstrumentalExemption(from.getMbMissingCredits(), target.getTitle()));
         }
         return target;
     }

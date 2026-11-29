@@ -150,12 +150,12 @@ public class RecordsServlet extends HttpServlet {
         PrintWriter w = resp.getWriter();
         w.write('\uFEFF'); // BOM：让 Excel 以 UTF-8 打开，中文/日文不乱码
         w.write(csvLine("status", "processed_time", "artist", "title", "album", "recording_id",
-            "release_group_id", "file_path", "target_file_path", "folder_path"));
+            "release_group_id", "mb_release_id", "mb_missing_credits", "file_path", "target_file_path", "folder_path"));
         int[] written = {0};
         service.exportStream(query, EXPORT_LIMIT, r -> {
             String folderPath = r.folderPath != null ? r.folderPath : service.resolveFolderPath(r.filePath);
             w.write(csvLine(r.status == null ? "" : r.status.name(), r.processedTime, r.artist, r.title, r.album,
-                r.recordingId, r.releaseGroupId, r.filePath, r.targetFilePath, folderPath));
+                r.recordingId, r.releaseGroupId, r.mbReleaseId, r.mbMissingCredits, r.filePath, r.targetFilePath, folderPath));
             if ((++written[0] % 500) == 0) {
                 w.flush();
             }
@@ -191,7 +191,7 @@ public class RecordsServlet extends HttpServlet {
 
     private ProcessedRecordQuery queryFromParams(HttpServletRequest req) {
         Map<String, Object> map = new HashMap<>();
-        for (String key : new String[]{"view", "q", "status", "album", "sort", "offset", "limit"}) {
+        for (String key : new String[]{"view", "q", "status", "album", "sort", "offset", "limit", "missingMbCredits"}) {
             String v = req.getParameter(key);
             if (v != null) map.put(key, v);
         }
@@ -204,6 +204,7 @@ public class RecordsServlet extends HttpServlet {
         q.view = "folder".equalsIgnoreCase(view) ? "folder" : "file";
         q.keyword = str(map.get("q"));
         q.album = str(map.get("album"));
+        q.missingMbCreditsOnly = boolValue(map.get("missingMbCredits"));
         q.sort = ProcessedRecordQuery.Sort.parse(str(map.get("sort")));
         String status = str(map.get("status"));
         if (status != null && !status.isBlank() && !"ALL".equalsIgnoreCase(status)) {
@@ -237,6 +238,13 @@ public class RecordsServlet extends HttpServlet {
 
     private static String str(Object value) {
         return value == null ? null : String.valueOf(value);
+    }
+
+    private static boolean boolValue(Object value) {
+        if (value == null) return false;
+        if (value instanceof Boolean b) return b;
+        String s = String.valueOf(value).trim();
+        return "true".equalsIgnoreCase(s) || "1".equals(s) || "yes".equalsIgnoreCase(s);
     }
 
     private String action(HttpServletRequest req) {

@@ -40,6 +40,8 @@ class RecordsServletTest {
 
     private Server server;
     private DatabaseService db;
+    private ProcessedFileLogger logger;
+    private ProcessedRecordService service;
     private String base;
     private final HttpClient http = HttpClient.newBuilder().cookieHandler(new CookieManager()).build();
     private final Gson gson = new Gson();
@@ -52,7 +54,7 @@ class RecordsServletTest {
         config.setDbSqlitePath(tempDir.resolve("web.db").toString());
         config.setMonitorDirectory(tempDir.resolve("music").toString());
         db = new DatabaseService(config);
-        ProcessedFileLogger logger = new ProcessedFileLogger(config, db);
+        logger = new ProcessedFileLogger(config, db);
 
         for (int i = 1; i <= 3; i++) {
             Path f = Files.createDirectories(tempDir.resolve("music/Album")).resolve("0" + i + ".flac");
@@ -64,7 +66,7 @@ class RecordsServletTest {
         logger.markFileAsProcessed(gone.toFile(), "FAILED", "=cmd", "gone.mp3", "Unknown Album");
         Files.delete(gone);
 
-        ProcessedRecordService service = new ProcessedRecordService(config, logger, null, null, null, () -> null);
+        service = new ProcessedRecordService(config, logger, null, null, null, () -> null);
         server = new Server(0);
         ServletContextHandler ctx = new ServletContextHandler(ServletContextHandler.SESSIONS);
         // 模拟已登录会话：固定 CSRF token
@@ -206,5 +208,37 @@ class RecordsServletTest {
 
         JsonObject after = gson.fromJson(get("/api/records/list?view=folder").body(), JsonObject.class);
         assertEquals(1, after.get("total").getAsInt());
+    }
+
+    @Test
+    void missingMbCreditsFilterAndActiveContributionLinkWorkInFileAndFolderViews() throws Exception {
+        String relId = "44444444-4444-4444-8444-444444444444";
+        Path f1 = Files.createDirectories(tempDir.resolve("music/IncompleteAlbum")).resolve("01.flac");
+        Path f2 = tempDir.resolve("music/IncompleteAlbum/02.flac");
+        Files.writeString(f1, "a");
+        Files.writeString(f2, "b");
+        logger.markFileAsProcessed(f1.toFile(), "77777777-7777-4777-8777-777777777771",
+            "Artist", "Track 1", "IncompleteAlbum", "rg-inc", null, relId, "L,A");
+        logger.markFileAsProcessed(f2.toFile(), "77777777-7777-4777-8777-777777777772",
+            "Artist", "Track 2", "IncompleteAlbum", "rg-inc", null, relId, "NONE");
+        service.setActiveCreditsContributionLookup((rid, dir) -> relId.equals(rid) ? "contrib-credits-1" : null);
+
+        // 文件视图仅返回缺幕后人员的 1 条（老记录与 NONE 不误报）
+        JsonObject fileFiltered = gson.fromJson(get("/api/records/list?view=file&missingMbCredits=1").body(), JsonObject.class);
+        assertEquals(1, fileFiltered.get("total").getAsInt());
+        JsonObject item = fileFiltered.getAsJsonArray("items").get(0).getAsJsonObject();
+        assertEquals("L,A", item.get("mbMissingCredits").getAsString());
+        assertEquals(relId, item.get("mbReleaseId").getAsString());
+        assertEquals("contrib-credits-1", item.get("activeContributionId").getAsString());
+
+        // 文件夹视图仅返回含缺失曲目的 1 个文件夹并聚合计数与活跃卡片 ID
+        JsonObject folderFiltered = gson.fromJson(get("/api/records/list?view=folder&missingMbCredits=1").body(), JsonObject.class);
+        assertEquals(1, folderFiltered.get("total").getAsInt());
+        JsonObject folder = folderFiltered.getAsJsonArray("items").get(0).getAsJsonObject();
+        assertEquals("IncompleteAlbum", folder.get("folderName").getAsString());
+        assertEquals(1, folder.get("mbMissingCreditsCount").getAsInt());
+        assertEquals(2, folder.get("mbMissingCreditsCheckedCount").getAsInt());
+        assertEquals(relId, folder.get("primaryReleaseId").getAsString());
+        assertEquals("contrib-credits-1", folder.get("activeContributionId").getAsString());
     }
 }

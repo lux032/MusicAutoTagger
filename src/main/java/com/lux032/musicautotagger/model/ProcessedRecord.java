@@ -25,6 +25,10 @@ public class ProcessedRecord {
     public String album;
     public String releaseGroupId;
     public String targetFilePath;
+    /** MusicBrainz Release MBID（常规 MB 入库或回填时记录，历史记录可能为空）。 */
+    public String mbReleaseId;
+    /** MusicBrainz 远端幕后人员缺失标记：null=未检测；"NONE"=齐全；"C,L,A" 等=缺对应角色。 */
+    public String mbMissingCredits;
     /** yyyy-MM-dd HH:mm:ss */
     public String processedTime;
     public Status status;
@@ -35,6 +39,8 @@ public class ProcessedRecord {
     public Boolean inMonitorDirectory;
     public String folderPath;
     public String discName;
+    /** 同 Release 若已存在活跃的幕后人员补录卡片，返回其 ID 供前端直达。 */
+    public String activeContributionId;
 
     public static Status classify(String recordingId) {
         if (recordingId == null) return Status.SUCCESS;

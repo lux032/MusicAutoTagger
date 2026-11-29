@@ -105,7 +105,23 @@
         'review.queue.unavailable': 'contrib.err.review.unavailable',
         'online.candidate.not.found': 'contrib.err.online.candidate.missing',
         'invalid.status': 'contrib.err.invalid.status',
-        'invalid.request': 'contrib.err.invalid.request'
+        'invalid.kind': 'contrib.err.invalid.kind',
+        'invalid.request': 'contrib.err.invalid.request',
+        // MusicBrainz 幕后人员补全与本地安全写回
+        'mb.credits.release.missing': 'contrib.err.credits.release.missing',
+        'mb.credits.enrich.unavailable': 'contrib.err.credits.enrich.unavailable',
+        'mb.credits.local.files.missing': 'contrib.err.credits.local.files.missing',
+        'mb.credits.nothing.to.write': 'contrib.err.credits.nothing.to.write',
+        'mb.credits.write.failed': 'contrib.err.credits.write.failed',
+        'mb.credits.rollback.partial': 'contrib.err.credits.rollback.partial',
+        'mb.credits.duplicate.target': 'contrib.err.credits.duplicate.target',
+        'mb.credits.sync.failed': 'contrib.err.credits.sync.failed',
+        'mb.credits.tracks.unmatched': 'contrib.err.credits.tracks.unmatched',
+        'mb.credits.relations.unavailable': 'contrib.err.credits.relations.unavailable',
+        'mb.contribution.kind.unsupported': 'contrib.err.kind.unsupported',
+        'mb.contribution.track.not.found': 'contrib.err.track.not.found',
+        'mb.contribution.artist.mbid.invalid': 'contrib.err.artist.mbid.invalid',
+        'tag.writer.unavailable': 'contrib.err.tag.writer.unavailable'
     });
 
     function humanError(code, overrides) {

@@ -366,6 +366,178 @@ class MbContributionServletTest {
         }
     }
 
+    @Test
+    void handlesCreditsEnrichmentListFilterUpdateWritebackAndRecheckEndpoints(@TempDir Path tempDir) throws Exception {
+        MusicConfig cfg = newConfig(tempDir);
+        Path outputDir = Files.createDirectories(tempDir.resolve("output/Artist/AlbumC"));
+        Path track1 = outputDir.resolve("01.wav");
+        writeWav(track1, 2);
+
+        String relId = "44444444-4444-4444-8444-444444444444";
+        String rgId = "55555555-5555-4555-8555-555555555555";
+        String rec1 = "77777777-7777-4777-8777-777777777771";
+        String lyricMbid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+
+        TagWriterService tagWriter = new TagWriterService(cfg);
+        MusicMetadata initMd = new MusicMetadata();
+        initMd.setTitle("Song C");
+        initMd.setAlbum("AlbumC");
+        initMd.setArtist("Artist");
+        initMd.setAlbumArtist("Artist");
+        initMd.setReleaseId(relId);
+        initMd.setRecordingId(rec1);
+        tagWriter.updateTagsOnExistingFile(track1.toFile(), initMd, null);
+
+        ProcessedFileLogger logger = new ProcessedFileLogger(cfg, null);
+        logger.markFileAsProcessed(track1.toFile(), rec1, "Artist", "Song C", "AlbumC",
+            rgId, track1.toString(), relId, "L");
+
+        MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
+        MbContributionItem card = new MbContributionItem();
+        card.setId("credits-http-1");
+        card.setKind(MbContributionItem.Kind.CREDITS_ENRICHMENT);
+        card.setStatus(MbContributionItem.Status.LINKED);
+        card.setLinkedReleaseId(relId);
+        card.setLinkedReleaseGroupId(rgId);
+        card.setArchivedOutputDir(outputDir.toString());
+        card.setArchivedFilePaths(List.of(track1.toString()));
+        card.setSourceRecordPaths(List.of(track1.toString()));
+        card.getDraft().setTitle("AlbumC");
+        card.getDraft().setAlbumArtist("Artist");
+        MbContributionItem.ContributionTrack ct = new MbContributionItem.ContributionTrack();
+        ct.setDiscNo(1);
+        ct.setTrackNo(1);
+        ct.setTitle("Song C");
+        ct.setExistingRecordingId(rec1);
+        ct.setLocalFilePath(track1.toString());
+        ct.setSourceRecordPath(track1.toString());
+        ct.setMbExistingComposers(List.of("Comp C"));
+        ct.setMbExistingArrangers(List.of("Arr C"));
+        ct.setMbMissingRoles("L");
+        card.getDraft().setTracks(List.of(ct));
+        store.upsert(card);
+
+        MusicBrainzClient stubMb = new MusicBrainzClient(cfg) {
+            @Override
+            public Optional<ReleaseDetail> getFullReleaseWithTracklist(String rawReleaseId) {
+                if (!relId.equals(rawReleaseId)) return Optional.empty();
+                return Optional.of(new ReleaseDetail(
+                    relId, rgId, "AlbumC", null, "official", "2026-01-01", "JP",
+                    null, null, "album", List.of(), false,
+                    "Artist", List.of("Artist"), null, null, null,
+                    null, null, null, null, 1,
+                    List.of(new ReleaseMediumDetail(1, "Digital Media", null, 1, List.of(
+                        new ReleaseTrackDetail(1, 1, "1", "66666666-6666-4666-8666-666666666661", rec1,
+                            "Song C", 2000L, "Artist", List.of("Artist"), null, null, null,
+                            List.of("Comp C"), List.of("Lyric C"), List.of("Arr C"),
+                            List.of(), List.of(lyricMbid), List.of(), true, "NONE")
+                    )))));
+            }
+        };
+
+        AdminCredentialsStore adminStore = new AdminCredentialsStore(tempDir.resolve("data/admin.json"));
+        SetupStateStore stateStore = new SetupStateStore(tempDir.resolve("data/setup.json"));
+
+        try (MusicBrainzContributionService service = new MusicBrainzContributionService(
+                cfg, store, stubMb, tagWriter, logger, null, null, new FileSystemUtils(cfg))) {
+            Server server = new Server(0);
+            ServletContextHandler ctx = new ServletContextHandler(ServletContextHandler.SESSIONS);
+            ctx.addFilter(AuthFilter.class, "/api/*", EnumSet.of(DispatcherType.REQUEST));
+            ctx.addServlet(new ServletHolder(new AuthServlet(adminStore, stateStore, cfg, tempDir.resolve("config.properties"))), "/api/auth/*");
+            ctx.addServlet(new ServletHolder(new MbContributionServlet(service)), "/api/mb-contributions/*");
+            server.setHandler(ctx);
+            server.start();
+            try {
+                String base = "http://127.0.0.1:" + ((ServerConnector) server.getConnectors()[0]).getLocalPort();
+                HttpClient http = HttpClient.newBuilder().cookieHandler(new CookieManager()).build();
+
+                HttpResponse<String> auth = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/auth/setup"))
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"username\":\"admin\",\"password\":\"password123\"}"))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString());
+                String csrf = gson.fromJson(auth.body(), JsonObject.class).get("csrfToken").getAsString();
+
+                // 1. kind 过滤校验
+                HttpResponse<String> listCredits = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/list?kind=CREDITS_ENRICHMENT")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, listCredits.statusCode());
+                JsonObject listJson = gson.fromJson(listCredits.body(), JsonObject.class);
+                assertEquals(1, listJson.getAsJsonArray("items").size());
+                assertEquals("CREDITS_ENRICHMENT", listJson.getAsJsonArray("items").get(0).getAsJsonObject().get("kind").getAsString());
+
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/list?kind=INVALID")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+
+                // 2. update-credits 非法 UUID 与非整数 trackNo 均返回 400
+                HttpResponse<String> badFloat = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-credits"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString(
+                            "{\"id\":\"credits-http-1\",\"tracks\":[{\"discNo\":1,\"trackNo\":1.5,\"lyricists\":[\"X\"]}]}"))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString());
+                assertEquals(400, badFloat.statusCode());
+                assertTrue(badFloat.body().contains("invalid.request"));
+
+                HttpResponse<String> badUpd = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-credits"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(Map.of(
+                            "id", "credits-http-1",
+                            "entityMbidOverrides", Map.of("Lyric C", "bad-uuid")
+                        )))).build(),
+                    HttpResponse.BodyHandlers.ofString());
+                assertEquals(400, badUpd.statusCode());
+                assertTrue(badUpd.body().contains("mb.contribution.artist.mbid.invalid"));
+
+                // 3. update-credits 保存成功
+                HttpResponse<String> okUpd = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-credits"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(Map.of(
+                            "id", "credits-http-1",
+                            "tracks", List.of(Map.of(
+                                "discNo", 1, "trackNo", 1, "recordingId", rec1,
+                                "lyricists", List.of("Lyric C"),
+                                "lyricistSource", "MANUAL"
+                            )),
+                            "entityMbidOverrides", Map.of("Lyric C", lyricMbid)
+                        )))).build(),
+                    HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, okUpd.statusCode());
+                assertTrue(gson.fromJson(okUpd.body(), JsonObject.class).getAsJsonObject("worksGuide").get("hasAnyCredits").getAsBoolean());
+
+                // 4. apply-local-credits 原位写回音频
+                HttpResponse<String> applyResp = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/apply-local-credits"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"credits-http-1\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, applyResp.statusCode());
+                assertEquals(1, gson.fromJson(applyResp.body(), JsonObject.class).get("updatedFiles").getAsInt());
+                assertEquals(List.of("Lyric C"), tagWriter.readTags(track1.toFile()).getLyricists());
+
+                // 5. recheck-remote-credits 复检消标
+                HttpResponse<String> recheckResp = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/recheck-remote-credits"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"credits-http-1\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, recheckResp.statusCode());
+                JsonObject rcJson = gson.fromJson(recheckResp.body(), JsonObject.class);
+                assertTrue(rcJson.get("allComplete").getAsBoolean());
+                assertEquals(0, rcJson.get("remainingMissingTrackCount").getAsInt());
+                assertEquals(1, rcJson.get("syncedRecordCount").getAsInt());
+                assertEquals("NONE", logger.findRecordsByPaths(List.of(track1.toString())).get(0).mbMissingCredits);
+            } finally {
+                server.stop();
+            }
+        }
+    }
+
     private static byte[] createPngBytes() throws Exception {
         BufferedImage img = new BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB);
         ByteArrayOutputStream out = new ByteArrayOutputStream();

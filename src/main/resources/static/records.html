@@ -8,10 +8,10 @@
     <link rel="stylesheet" href="app.css?v=11">
     <script src="i18n.js?v=1"></script>
     <script src="ui.js?v=1"></script>
-    <script src="errors.js?v=1"></script>
+    <script src="errors.js?v=2"></script>
     <script src="api.js?v=1"></script>
     <script src="shell.js?v=2"></script>
-    <script src="search-queue.js?v=3"></script>
+    <script src="search-queue.js?v=4"></script>
     <style>
         /* ---------- 工具栏 ---------- */
         .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
@@ -50,6 +50,16 @@
 
         .filter-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
         .filter-spacer { flex: 1; }
+        .filter-toggle {
+            display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px;
+            border: 1px solid var(--border-strong); background: #fff; color: var(--text-soft);
+            font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: .15s; white-space: nowrap;
+        }
+        .filter-toggle svg { width: 14px; height: 14px; flex: 0 0 auto; }
+        .filter-toggle:hover { border-color: #e6b86a; color: #9a5b00; background: #fffbf2; }
+        .filter-toggle.active { background: var(--warn-soft); color: #9a5b00; border-color: #e6b86a; box-shadow: var(--shadow-sm); }
+        .badge.mb-missing { background: var(--warn-soft); color: #9a5b00; border: 1px solid #f2d29b; }
+        .badge.mb-ok { background: var(--success-soft, #eaf7ef); color: var(--success); border: 1px solid #c6e9d2; }
         .chip {
             display: inline-flex; align-items: center; gap: 6px; background: var(--primary-soft); color: var(--primary-dark);
             border-radius: 999px; padding: 4px 6px 4px 12px; font-size: 12.5px; font-weight: 600; max-width: 100%;
@@ -75,7 +85,7 @@
         .list.is-loading { opacity: .55; pointer-events: none; }
         .row {
             display: grid; align-items: center; gap: 12px;
-            grid-template-columns: 22px minmax(0, 2.3fr) minmax(0, 1.4fr) 128px 116px 104px;
+            grid-template-columns: 22px minmax(0, 2.2fr) minmax(0, 1.3fr) 156px 110px 136px;
             padding: 9px 12px; border-bottom: 1px solid var(--border); background: #fff; cursor: pointer;
         }
         .row:last-child { border-bottom: none; }
@@ -130,7 +140,7 @@
         .folder-children-msg.err { color: var(--danger); }
         .child-row {
             display: grid; align-items: center; gap: 12px;
-            grid-template-columns: 22px minmax(0, 2.3fr) minmax(0, 1.4fr) 128px 116px 104px;
+            grid-template-columns: 22px minmax(0, 2.2fr) minmax(0, 1.3fr) 156px 110px 136px;
             padding: 8px 12px 8px 30px; border-bottom: 1px dashed var(--border); background: transparent; cursor: pointer;
         }
         .child-row:last-child { border-bottom: none; }
@@ -162,6 +172,10 @@
         .icon-action svg { width: 16px; height: 16px; }
         .icon-action:hover { background: #fff; border-color: var(--border-strong); color: var(--primary); }
         .icon-action.danger:hover { color: var(--danger); border-color: #f3c4c4; background: var(--danger-soft); }
+        .icon-action.credits { color: #b4690e; }
+        .icon-action.credits:hover { color: #8c4f00; border-color: #f2d29b; background: var(--warn-soft); }
+        .icon-action.credits.active-card { color: var(--primary); background: var(--primary-soft); border-color: var(--primary-line); }
+        .icon-action.credits.active-card:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
 
         .sort-head { border: none; background: none; font: inherit; color: inherit; cursor: pointer; padding: 0; display: inline-flex; gap: 4px; align-items: center; }
         .sort-head:hover { color: var(--primary); }
@@ -324,6 +338,10 @@
                 <button class="tab" data-status="FAILED"><span data-i18n="records.tab.failed">失败</span><span class="count" data-count="FAILED">0</span></button>
                 <button class="tab" data-status="OTHER"><span data-i18n="records.tab.other">其他</span><span class="count" data-count="OTHER">0</span></button>
             </div>
+            <button type="button" class="filter-toggle" id="missingCreditsToggle" aria-pressed="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"></path></svg>
+                <span data-i18n="records.mb.filter.missing">仅看 MB 缺幕后人员</span>
+            </button>
             <div class="chip" id="albumChip" style="display:none;">
                 <span id="albumChipText"></span>
                 <button type="button" onclick="setAlbum('')" aria-label="clear">×</button>
@@ -414,8 +432,10 @@
     const ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>';
     const ICON_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>';
     const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+    const ICON_SPARK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"></path></svg>';
+    const ICON_CONTRIB = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path><path d="M5 19h14"></path></svg>';
 
-    const state = { view: 'folder', q: '', status: 'ALL', album: '', sort: 'TIME_DESC', page: 0, size: 50 };
+    const state = { view: 'folder', q: '', status: 'ALL', album: '', missingMbCredits: false, sort: 'TIME_DESC', page: 0, size: 50 };
     let csrfToken = null;
     let items = [], total = 0, totalFiles = 0, counts = {}, monitoring = { active: false, paused: false };
     let selected = new Map();      // filePath -> record 或 folderPath -> folderRecord
@@ -464,6 +484,7 @@
         state.q = p.get('q') || '';
         state.status = ['ALL', 'SUCCESS', 'FAILED', 'OTHER'].includes(p.get('status')) ? p.get('status') : 'ALL';
         state.album = p.get('album') || '';
+        state.missingMbCredits = p.get('missingMbCredits') === '1' || p.get('missingMbCredits') === 'true';
         const sorts = ['TIME_DESC', 'TIME_ASC', 'ALBUM', 'ARTIST', 'TITLE', 'PATH'];
         state.sort = sorts.includes(p.get('sort')) ? p.get('sort') : 'TIME_DESC';
         if (isFolderView() && state.sort === 'TITLE') state.sort = 'TIME_DESC';
@@ -478,6 +499,7 @@
         if (state.q) p.set('q', state.q);
         if (state.status !== 'ALL') p.set('status', state.status);
         if (state.album) p.set('album', state.album);
+        if (state.missingMbCredits) p.set('missingMbCredits', '1');
         if (state.sort !== 'TIME_DESC') p.set('sort', state.sort);
         if (state.page > 0) p.set('page', String(state.page + 1));
         const qs = p.toString();
@@ -485,7 +507,7 @@
     }
 
     function filterObject() {
-        return { view: state.view, q: state.q, status: state.status, album: state.album, sort: state.sort };
+        return { view: state.view, q: state.q, status: state.status, album: state.album, missingMbCredits: state.missingMbCredits, sort: state.sort };
     }
 
     function queryString(withPaging) {
@@ -494,6 +516,7 @@
         if (state.q) p.set('q', state.q);
         if (state.status !== 'ALL') p.set('status', state.status);
         if (state.album) p.set('album', state.album);
+        if (state.missingMbCredits) p.set('missingMbCredits', '1');
         p.set('sort', state.sort);
         if (withPaging) {
             p.set('offset', String(state.page * state.size));
@@ -538,6 +561,16 @@
             if (!tab) return;
             state.status = tab.dataset.status;
             resetAndLoad();
+        });
+        document.getElementById('missingCreditsToggle').addEventListener('click', () => {
+            state.missingMbCredits = !state.missingMbCredits;
+            resetAndLoad();
+        });
+        window.addEventListener('mat:search-queue', e => {
+            const newlyFinished = (e.detail && e.detail.newlyFinished) || [];
+            if (newlyFinished.some(t => t && t.origin === 'MB_CREDITS_ENRICH')) {
+                load({ silent: true });
+            }
         });
         document.getElementById('list').addEventListener('click', onListClick);
         document.getElementById('pages').addEventListener('click', e => {
@@ -607,6 +640,11 @@
         document.getElementById('sizeSelect').value = String(state.size);
         document.querySelectorAll('#viewSwitch .tab').forEach(t => t.classList.toggle('active', t.dataset.view === state.view));
         document.querySelectorAll('#tabs .tab').forEach(t => t.classList.toggle('active', t.dataset.status === state.status));
+        const mct = document.getElementById('missingCreditsToggle');
+        if (mct) {
+            mct.classList.toggle('active', !!state.missingMbCredits);
+            mct.setAttribute('aria-pressed', state.missingMbCredits ? 'true' : 'false');
+        }
         const chip = document.getElementById('albumChip');
         chip.style.display = state.album ? 'inline-flex' : 'none';
         document.getElementById('albumChipText').textContent = TF('records.album.filter', state.album);
@@ -734,7 +772,17 @@
     }
 
     function hasFilters() {
-        return !!(state.q || state.album || state.status !== 'ALL');
+        return !!(state.q || state.album || state.status !== 'ALL' || state.missingMbCredits);
+    }
+
+    function isMissingMbCredits(code) {
+        return !!(code && String(code).trim() && String(code).trim().toUpperCase() !== 'NONE');
+    }
+
+    function formatMissingRoles(code) {
+        if (!isMissingMbCredits(code)) return '';
+        const parts = String(code).split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+        return parts.map(ch => T('records.mb.role.' + ch, ch)).join('/');
     }
 
     function bindCoverImages(root) {
@@ -839,12 +887,20 @@
                     </div>
                     <div class="col-album">${albumColHtml}</div>
                     <div class="col-status status-cell">
-                        <div class="badges">${folderStatusBadges(f)}</div>
+                        <div class="badges">
+                            ${folderStatusBadges(f)}
+                            ${f.mbMissingCreditsCount > 0 ? `<span class="badge mb-missing" title="${esc(TF('records.mb.missing.folder.tip', f.mbMissingCreditsCount))}">${esc(TF('records.mb.missing.folder.badge', f.mbMissingCreditsCount, f.mbMissingCreditsCheckedCount || f.successCount || f.totalCount))}</span>` : ''}
+                        </div>
                         ${folderStatusSub(f)}
                         ${f.missingSourceCount > 0 ? `<span class="warn-text">${esc(TF('records.folder.missing.source', f.missingSourceCount))}</span>` : ''}
                     </div>
                     <div class="col-time time" title="${esc(f.latestProcessedTime || '')}">${esc(relTime(f.latestProcessedTime))}</div>
                     <div class="row-actions">
+                        ${f.activeContributionId
+                            ? `<a class="icon-action credits active-card" href="contributions.html?id=${encodeURIComponent(f.activeContributionId)}" title="${esc(T('records.mb.action.open.contrib'))}">${ICON_CONTRIB}</a>`
+                            : (f.mbMissingCreditsCount > 0
+                                ? `<button class="icon-action credits" data-folder-act="enrich-credits" data-i="${i}" title="${esc(T('records.mb.action.enrich.folder'))}">${ICON_SPARK}</button>`
+                                : '')}
                         <button class="icon-action" data-folder-act="reidentify" data-i="${i}" title="${esc(T('records.folder.action.reidentify'))}">${ICON_REID}</button>
                         <button class="icon-action danger" data-folder-act="forget" data-i="${i}" title="${esc(T('records.folder.action.forget'))}">${ICON_TRASH}</button>
                         <button class="icon-action" data-folder-act="toggle" data-i="${i}" title="${esc(T(isOpen ? 'records.folder.collapse' : 'records.folder.expand'))}">${isOpen ? ICON_COLLAPSE : ICON_EXPAND}</button>
@@ -951,6 +1007,11 @@
                 </div>
                 <div class="col-time time" title="${esc(r.processedTime || '')}">${esc(relTime(r.processedTime))}</div>
                 <div class="row-actions">
+                    ${r.activeContributionId
+                        ? `<a class="icon-action credits active-card" href="contributions.html?id=${encodeURIComponent(r.activeContributionId)}" title="${esc(T('records.mb.action.open.contrib'))}">${ICON_CONTRIB}</a>`
+                        : (r.status === 'SUCCESS' && isMissingMbCredits(r.mbMissingCredits)
+                            ? `<button class="icon-action credits" data-child-act="enrich-credits" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.mb.action.enrich.file'))}">${ICON_SPARK}</button>`
+                            : '')}
                     <button class="icon-action" data-child-act="reidentify" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.action.reidentify'))}">${ICON_REID}</button>
                     <button class="icon-action danger" data-child-act="forget" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.action.forget'))}">${ICON_TRASH}</button>
                     <button class="icon-action" data-child-act="detail" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.action.detail'))}">${ICON_INFO}</button>
@@ -981,6 +1042,11 @@
                 </div>
                 <div class="col-time time" title="${esc(r.processedTime || '')}">${esc(relTime(r.processedTime))}</div>
                 <div class="row-actions">
+                    ${r.activeContributionId
+                        ? `<a class="icon-action credits active-card" href="contributions.html?id=${encodeURIComponent(r.activeContributionId)}" title="${esc(T('records.mb.action.open.contrib'))}">${ICON_CONTRIB}</a>`
+                        : (r.status === 'SUCCESS' && isMissingMbCredits(r.mbMissingCredits)
+                            ? `<button class="icon-action credits" data-act="enrich-credits" data-i="${i}" title="${esc(T('records.mb.action.enrich.file'))}">${ICON_SPARK}</button>`
+                            : '')}
                     <button class="icon-action" data-act="reidentify" data-i="${i}" title="${esc(T('records.action.reidentify'))}">${ICON_REID}</button>
                     <button class="icon-action danger" data-act="forget" data-i="${i}" title="${esc(T('records.action.forget'))}">${ICON_TRASH}</button>
                     <button class="icon-action" data-act="detail" data-i="${i}" title="${esc(T('records.action.detail'))}">${ICON_INFO}</button>
@@ -1006,6 +1072,9 @@
             let html = `<span class="badge confirmed">${esc(T('records.status.success'))}</span>`;
             if (id === 'LOCAL_TAGS') html += `<span class="badge unverified">${esc(T('records.status.local.tags'))}</span>`;
             if (id === 'ONLINE_SEARCH') html += `<span class="badge unverified">${esc(T('records.status.online'))}</span>`;
+            if (isMissingMbCredits(r.mbMissingCredits)) {
+                html += `<span class="badge mb-missing" title="${esc(T('records.mb.missing.file.tip'))}">${esc(TF('records.mb.missing.file.badge', formatMissingRoles(r.mbMissingCredits)))}</span>`;
+            }
             return html;
         }
         if (r.status === 'FAILED') {
@@ -1082,6 +1151,7 @@
     }
 
     function onListClick(e) {
+        if (e.target.closest('a.icon-action')) return;
         const sortBtn = e.target.closest('[data-sort]');
         if (sortBtn) { state.sort = sortBtn.dataset.sort; resetAndLoad(); return; }
 
@@ -1124,6 +1194,7 @@
             const r = childRecordAt(childAct);
             if (!r) return;
             if (childAct.dataset.childAct === 'detail') openDetail(r);
+            else if (childAct.dataset.childAct === 'enrich-credits') triggerEnrichCredits({ filePath: r.filePath }, r.title || r.fileName);
             else runAction(childAct.dataset.childAct, { paths: [r.filePath] });
             return;
         }
@@ -1148,6 +1219,7 @@
             const f = items[Number(folderAct.dataset.i)];
             if (!f) return;
             if (folderAct.dataset.folderAct === 'toggle') toggleFolderExpand(f.folderPath);
+            else if (folderAct.dataset.folderAct === 'enrich-credits') triggerEnrichCredits({ folderPath: f.folderPath }, f.primaryAlbum || folderDisplayName(f));
             else runAction(folderAct.dataset.folderAct, { folders: [f.folderPath] });
             return;
         }
@@ -1160,6 +1232,7 @@
         if (act) {
             const r = items[Number(act.dataset.i)];
             if (act.dataset.act === 'detail') openDetail(r);
+            else if (act.dataset.act === 'enrich-credits') triggerEnrichCredits({ filePath: r.filePath }, r.title || r.fileName);
             else runAction(act.dataset.act, { paths: [r.filePath] });
             return;
         }
@@ -1181,8 +1254,26 @@
     }
 
     function clearFilters() {
-        state.q = ''; state.album = ''; state.status = 'ALL';
+        state.q = ''; state.album = ''; state.status = 'ALL'; state.missingMbCredits = false;
         resetAndLoad();
+    }
+
+    async function triggerEnrichCredits(payload, label) {
+        try {
+            const res = await api('/api/search-queue/enqueue-mb-credits', {
+                method: 'POST',
+                body: JSON.stringify(payload || {})
+            });
+            if (window.SearchQueue) {
+                SearchQueue.refresh();
+                SearchQueue.openDrawer(res.task && res.task.id ? res.task.id : null);
+            }
+            toast(res.alreadyActive
+                ? T('records.mb.toast.already')
+                : TF('records.mb.toast.enqueued', label || ''));
+        } catch (e) {
+            toast(TF('records.action.failed', e.message));
+        }
     }
 
     function bulk(kind) {
@@ -1294,6 +1385,22 @@
                 ? `<a href="https://musicbrainz.org/release-group/${encodeURIComponent(r.releaseGroupId)}" target="_blank" rel="noopener">${esc(r.releaseGroupId)}</a>`
                 : `<code>${esc(r.releaseGroupId)}</code>`);
         }
+        if (r.mbReleaseId) {
+            add(T('records.mb.field.release'), mbId.test(r.mbReleaseId)
+                ? `<a href="https://musicbrainz.org/release/${encodeURIComponent(r.mbReleaseId)}" target="_blank" rel="noopener">${esc(r.mbReleaseId)}</a>`
+                : `<code>${esc(r.mbReleaseId)}</code>`);
+        }
+        if (r.status === 'SUCCESS' && r.mbMissingCredits) {
+            if (isMissingMbCredits(r.mbMissingCredits)) {
+                const actionHtml = r.activeContributionId
+                    ? `<a class="btn primary sm" style="margin-left:8px;" href="contributions.html?id=${encodeURIComponent(r.activeContributionId)}">${esc(T('records.mb.action.open.contrib'))}</a>`
+                    : `<button type="button" class="btn soft sm" style="margin-left:8px;" id="detailEnrichCreditsBtn">${esc(T('records.mb.action.enrich.file'))}</button>`;
+                add(T('records.mb.field.credits'),
+                    `<span class="badge mb-missing">${esc(TF('records.mb.missing.file.badge', formatMissingRoles(r.mbMissingCredits)))}</span>${actionHtml}`);
+            } else if (String(r.mbMissingCredits).toUpperCase() === 'NONE') {
+                add(T('records.mb.field.credits'), `<span class="badge mb-ok">${esc(T('records.mb.complete.badge'))}</span>`);
+            }
+        }
 
         document.getElementById('detailBody').innerHTML = `
             <div class="detail-head">
@@ -1309,6 +1416,16 @@
             img.onerror = () => img.remove();
         });
         document.querySelectorAll('#detailBody [data-copy]').forEach(b => b.addEventListener('click', () => copyText(b.dataset.copy)));
+        const enrichBtn = document.getElementById('detailEnrichCreditsBtn');
+        if (enrichBtn) {
+            enrichBtn.addEventListener('click', () => {
+                const rec = detailRecord;
+                if (rec) {
+                    closeDetail();
+                    triggerEnrichCredits({ filePath: rec.filePath }, rec.title || rec.fileName);
+                }
+            });
+        }
         document.getElementById('detailDialog').classList.add('show');
     }
 

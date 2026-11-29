@@ -99,16 +99,53 @@ public class MbContributionStore {
             return Optional.empty();
         }
         for (MbContributionItem item : items.values()) {
-            if (norm.equals(normalizePathKey(item.getArchivedOutputDir()))) {
+            if (item.effectiveKind() == MbContributionItem.Kind.RELEASE_SUBMISSION
+                    && norm.equals(normalizePathKey(item.getArchivedOutputDir()))) {
                 return Optional.of(item);
             }
         }
         return Optional.empty();
     }
 
+    /** 按 Release MBID（及可选归档目录）查找未关闭的活跃幕后人员补录卡片，用于同 Release 单曲/整专合并。 */
+    public synchronized Optional<MbContributionItem> findActiveCreditsEnrichmentByReleaseId(
+            String rawReleaseId, String archivedOutputDir) {
+        String releaseId = MusicBrainzArtistCache.normalizeValidMbid(rawReleaseId);
+        if (releaseId == null) {
+            return Optional.empty();
+        }
+        String normDir = normalizePathKey(archivedOutputDir);
+        MbContributionItem fallback = null;
+        for (MbContributionItem item : items.values()) {
+            if (item == null || !item.isCreditsEnrichment() || item.isTerminal()) {
+                continue;
+            }
+            String linked = MusicBrainzArtistCache.normalizeValidMbid(item.getLinkedReleaseId());
+            if (!releaseId.equals(linked)) {
+                continue;
+            }
+            if (normDir != null && normDir.equals(normalizePathKey(item.getArchivedOutputDir()))) {
+                return Optional.of(item);
+            }
+            if (fallback == null) {
+                fallback = item;
+            }
+        }
+        return Optional.ofNullable(fallback);
+    }
+
     public synchronized List<MbContributionItem> list(MbContributionItem.Status statusFilter, boolean actionableOnly) {
+        return list(statusFilter, null, actionableOnly);
+    }
+
+    public synchronized List<MbContributionItem> list(MbContributionItem.Status statusFilter,
+                                                      MbContributionItem.Kind kindFilter,
+                                                      boolean actionableOnly) {
         List<MbContributionItem> result = new ArrayList<>();
         for (MbContributionItem item : items.values()) {
+            if (kindFilter != null && item.effectiveKind() != kindFilter) {
+                continue;
+            }
             if (statusFilter != null && item.getStatus() != statusFilter) {
                 continue;
             }
@@ -130,8 +167,12 @@ public class MbContributionStore {
         int completed = 0;
         int dismissed = 0;
         int checkFailed = 0;
+        int creditsEnrichment = 0;
         for (MbContributionItem item : items.values()) {
             if (item == null || item.getStatus() == null) continue;
+            if (item.isCreditsEnrichment() && !item.isTerminal()) {
+                creditsEnrichment++;
+            }
             switch (item.getStatus()) {
                 case CHECKING -> checking++;
                 case READY_TO_SEED -> readyToSeed++;
@@ -151,13 +192,14 @@ public class MbContributionStore {
         map.put("completed", completed);
         map.put("dismissed", dismissed);
         map.put("checkFailed", checkFailed);
+        map.put("creditsEnrichment", creditsEnrichment);
         map.put("actionable", actionable);
         map.put("total", items.size());
         return map;
     }
 
     /**
-     * 新增或按 {@code reviewItemId} / {@code archivedOutputDir} 去重更新条目；
+     * 新增或按条目类型去重更新条目；
      * 严格遵循「先持久化快照，成功后再发布内存状态与清理旧备份」。
      */
     public synchronized MbContributionItem upsert(MbContributionItem incoming) {
@@ -169,11 +211,18 @@ public class MbContributionStore {
         if (incoming.getId() != null && !incoming.getId().isBlank()) {
             existing = items.get(incoming.getId().trim());
         }
-        if (existing == null && incoming.getReviewItemId() != null && !incoming.getReviewItemId().isBlank()) {
-            existing = findByReviewItemId(incoming.getReviewItemId()).orElse(null);
-        }
-        if (existing == null && incoming.getArchivedOutputDir() != null && !incoming.getArchivedOutputDir().isBlank()) {
-            existing = findByArchivedOutputDir(incoming.getArchivedOutputDir()).orElse(null);
+        if (incoming.isCreditsEnrichment()) {
+            if (existing == null) {
+                existing = findActiveCreditsEnrichmentByReleaseId(
+                    incoming.getLinkedReleaseId(), incoming.getArchivedOutputDir()).orElse(null);
+            }
+        } else {
+            if (existing == null && incoming.getReviewItemId() != null && !incoming.getReviewItemId().isBlank()) {
+                existing = findByReviewItemId(incoming.getReviewItemId()).orElse(null);
+            }
+            if (existing == null && incoming.getArchivedOutputDir() != null && !incoming.getArchivedOutputDir().isBlank()) {
+                existing = findByArchivedOutputDir(incoming.getArchivedOutputDir()).orElse(null);
+            }
         }
 
         MbContributionItem candidate = deepCopy(incoming);
@@ -219,6 +268,52 @@ public class MbContributionStore {
         if (terminalBackupToDelete != null) {
             deleteCoverBackupQuietly(terminalBackupToDelete);
         }
+        return candidate;
+    }
+
+    /**
+     * 在单次存储锁内原子查找同 Release 未关闭的活跃 {@code CREDITS_ENRICHMENT} 卡片并执行合并持久化；
+     * 若原卡片已并发进入终态或尚不存在则创建全新卡片，彻底避免丢更新或误重新打开已归档卡片。
+     */
+    public synchronized MbContributionItem upsertActiveCreditsEnrichment(
+            String rawReleaseId,
+            String archivedOutputDir,
+            java.util.function.Supplier<MbContributionItem> creator,
+            java.util.function.Consumer<MbContributionItem> merger) {
+        long now = System.currentTimeMillis();
+        MbContributionItem existing = findActiveCreditsEnrichmentByReleaseId(rawReleaseId, archivedOutputDir).orElse(null);
+        MbContributionItem candidate;
+        if (existing != null && !existing.isTerminal()) {
+            candidate = deepCopy(existing);
+            candidate.ensureThreadSafeCollections();
+        } else {
+            candidate = creator != null ? creator.get() : new MbContributionItem();
+            if (candidate.getId() == null || candidate.getId().isBlank()) {
+                candidate.setId(UUID.randomUUID().toString());
+            }
+            candidate.setKind(MbContributionItem.Kind.CREDITS_ENRICHMENT);
+            candidate.setCreatedAt(now);
+            candidate.setRevision(1L);
+            candidate.ensureThreadSafeCollections();
+        }
+        if (merger != null) {
+            merger.accept(candidate);
+        }
+        candidate.setKind(MbContributionItem.Kind.CREDITS_ENRICHMENT);
+        if (existing != null && !existing.isTerminal()) {
+            candidate.setId(existing.getId());
+            if (candidate.getCreatedAt() <= 0L) {
+                candidate.setCreatedAt(existing.getCreatedAt() > 0L ? existing.getCreatedAt() : now);
+            }
+            candidate.setRevision(Math.max(1L, existing.getRevision()) + 1L);
+        }
+        candidate.setUpdatedAt(now);
+        candidate.ensureThreadSafeCollections();
+
+        Map<String, MbContributionItem> nextMap = new LinkedHashMap<>(items);
+        nextMap.put(candidate.getId(), candidate);
+        persistSnapshotOrThrow(nextMap);
+        items.put(candidate.getId(), candidate);
         return candidate;
     }
 

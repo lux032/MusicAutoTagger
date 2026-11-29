@@ -1,8 +1,15 @@
 package com.lux032.musicautotagger.web;
 
 import com.google.gson.Gson;
+import com.lux032.musicautotagger.model.MbContributionItem;
+import com.lux032.musicautotagger.model.ProcessedRecord;
+import com.lux032.musicautotagger.service.MusicBrainzArtistCache;
+import com.lux032.musicautotagger.service.MusicBrainzContributionService;
+import com.lux032.musicautotagger.service.MusicBrainzCreditsEnrichmentService;
 import com.lux032.musicautotagger.service.OnlineSearchQueueService;
+import com.lux032.musicautotagger.service.ProcessedRecordService;
 import com.lux032.musicautotagger.service.RecoveryService;
+import com.lux032.musicautotagger.util.MbMissingCreditsEvaluator;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -10,12 +17,15 @@ import jakarta.servlet.http.HttpSession;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 统一 LLM 联网搜索队列 API（/api/search-queue/*）。
@@ -37,11 +47,25 @@ public class SearchQueueServlet extends HttpServlet {
 
     private final OnlineSearchQueueService queueService;
     private final RecoveryService recoveryService;
+    private final ProcessedRecordService processedRecordService;
+    private final MusicBrainzCreditsEnrichmentService creditsEnrichmentService;
+    private final MusicBrainzContributionService contributionService;
     private final Gson gson = new Gson();
 
     public SearchQueueServlet(OnlineSearchQueueService queueService, RecoveryService recoveryService) {
+        this(queueService, recoveryService, null, null, null);
+    }
+
+    public SearchQueueServlet(OnlineSearchQueueService queueService,
+                              RecoveryService recoveryService,
+                              ProcessedRecordService processedRecordService,
+                              MusicBrainzCreditsEnrichmentService creditsEnrichmentService,
+                              MusicBrainzContributionService contributionService) {
         this.queueService = queueService;
         this.recoveryService = recoveryService;
+        this.processedRecordService = processedRecordService;
+        this.creditsEnrichmentService = creditsEnrichmentService;
+        this.contributionService = contributionService;
     }
 
     @Override
@@ -66,6 +90,7 @@ public class SearchQueueServlet extends HttpServlet {
             switch (action) {
                 case "enqueue-review" -> handleEnqueueReview(body, resp);
                 case "enqueue-recovery" -> handleEnqueueRecovery(body, resp);
+                case "enqueue-mb-credits" -> handleEnqueueMbCredits(body, resp);
                 case "prioritize" -> {
                     Map<String, Object> task = queueService.prioritize(str(body.get("taskId")));
                     if (task == null) {
@@ -103,7 +128,7 @@ public class SearchQueueServlet extends HttpServlet {
         } catch (IOException e) {
             String message = e.getMessage() == null ? "search.queue.failed" : e.getMessage();
             int status = switch (message) {
-                case "llm.web.search.unavailable", "cover.search.unavailable", "search.queue.closed" -> 503;
+                case "llm.web.search.unavailable", "cover.search.unavailable", "mb.credits.enrich.unavailable", "search.queue.closed" -> 503;
                 case "item.not.found", "recovery.item.not.found", "search.task.not.found" -> 404;
                 case "item.already.resolved", "recovery.already.running" -> 409;
                 default -> 400;
@@ -226,6 +251,220 @@ public class SearchQueueServlet extends HttpServlet {
             payload.put("task", enqueued.get(0));
         }
         respond(resp, 202, payload);
+    }
+
+    private void handleEnqueueMbCredits(Map<String, Object> body, HttpServletResponse resp) throws IOException {
+        if (creditsEnrichmentService == null || !queueService.isMbCreditsEnrichAvailable()) {
+            respond(resp, 503, Map.of("error", "llm.web.search.unavailable"));
+            return;
+        }
+        String contributionId = str(body.get("contributionId"));
+        String folderPath = str(body.get("folderPath"));
+        String filePath = str(body.get("filePath"));
+
+        MusicBrainzCreditsEnrichmentService.EnrichmentRequest request;
+        if (contributionId != null && !contributionId.isBlank()) {
+            if (contributionService == null) {
+                respond(resp, 503, Map.of("error", "mb.credits.enrich.unavailable"));
+                return;
+            }
+            var detailOpt = contributionService.getDetailView(contributionId.trim());
+            if (detailOpt.isEmpty()) {
+                respond(resp, 404, Map.of("error", "item.not.found"));
+                return;
+            }
+            MbContributionItem item = detailOpt.get().item();
+            if (!item.isCreditsEnrichment()) {
+                respond(resp, 400, Map.of("error", "mb.contribution.kind.unsupported"));
+                return;
+            }
+            if (item.isTerminal()) {
+                respond(resp, 409, Map.of("error", "item.already.resolved"));
+                return;
+            }
+            String relId = MusicBrainzArtistCache.normalizeValidMbid(item.getLinkedReleaseId());
+            if (relId == null) {
+                respond(resp, 400, Map.of("error", "mb.credits.release.missing"));
+                return;
+            }
+            Map<String, List<ProcessedRecord>> siblingRecsByRecId = collectSiblingRecordsForRelease(item, relId);
+            Set<String> claimedSourcePaths = new LinkedHashSet<>();
+            if (item.getDraft() != null && item.getDraft().getTracks() != null) {
+                for (MbContributionItem.ContributionTrack tr : item.getDraft().getTracks()) {
+                    if (tr != null && tr.getSourceRecordPath() != null && !tr.getSourceRecordPath().isBlank()) {
+                        claimedSourcePaths.add(tr.getSourceRecordPath());
+                    }
+                }
+            }
+            List<MusicBrainzCreditsEnrichmentService.TargetTrackSpec> specs = new ArrayList<>();
+            if (item.getDraft() != null && item.getDraft().getTracks() != null) {
+                for (MbContributionItem.ContributionTrack tr : item.getDraft().getTracks()) {
+                    if (tr == null) continue;
+                    String srcPath = tr.getSourceRecordPath();
+                    String localPath = tr.getLocalFilePath();
+                    String recId = MusicBrainzArtistCache.normalizeValidMbid(tr.getExistingRecordingId());
+                    if ((srcPath == null || srcPath.isBlank() || localPath == null || localPath.isBlank()) && recId != null) {
+                        List<ProcessedRecord> candidates = siblingRecsByRecId.get(recId);
+                        if (candidates != null) {
+                            for (ProcessedRecord cand : candidates) {
+                                if (cand == null || cand.filePath == null || claimedSourcePaths.contains(cand.filePath)) {
+                                    continue;
+                                }
+                                if (srcPath == null || srcPath.isBlank()) {
+                                    srcPath = cand.filePath;
+                                }
+                                if (localPath == null || localPath.isBlank()) {
+                                    localPath = cand.targetFilePath;
+                                }
+                                claimedSourcePaths.add(cand.filePath);
+                                break;
+                            }
+                        }
+                    }
+                    specs.add(new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(
+                        srcPath, localPath, tr.getExistingRecordingId(),
+                        tr.getTitle(), tr.getMbMissingRoles()));
+                }
+            }
+            String label = item.getDraft() != null && item.getDraft().getTitle() != null
+                ? item.getDraft().getTitle() : item.getLinkedReleaseTitle();
+            request = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+                relId, item.getArchivedOutputDir(), label, specs, false);
+        } else if (folderPath != null && !folderPath.isBlank()) {
+            if (processedRecordService == null) {
+                respond(resp, 503, Map.of("error", "mb.credits.enrich.unavailable"));
+                return;
+            }
+            List<ProcessedRecord> allInFolder = processedRecordService.listFolderFiles(folderPath.trim());
+            List<ProcessedRecord> successRecs = allInFolder.stream()
+                .filter(r -> r != null && r.status == ProcessedRecord.Status.SUCCESS)
+                .toList();
+            if (successRecs.isEmpty()) {
+                respond(resp, 404, Map.of("error", "item.not.found"));
+                return;
+            }
+            List<ProcessedRecord> missingRecs = successRecs.stream()
+                .filter(r -> MbMissingCreditsEvaluator.isMissing(r.mbMissingCredits))
+                .toList();
+            List<ProcessedRecord> releaseSource = missingRecs.isEmpty() ? successRecs : missingRecs;
+            String releaseId = creditsEnrichmentService.resolveReleaseIdForRecords(releaseSource);
+            if (releaseId == null) {
+                releaseId = creditsEnrichmentService.resolveReleaseIdForRecords(successRecs);
+            }
+            if (releaseId == null) {
+                respond(resp, 400, Map.of("error", "mb.credits.release.missing"));
+                return;
+            }
+            final String resolvedReleaseId = releaseId;
+            List<ProcessedRecord> scope = successRecs.stream()
+                .filter(r -> r.mbReleaseId == null || r.mbReleaseId.isBlank()
+                    || resolvedReleaseId.equalsIgnoreCase(r.mbReleaseId.trim()))
+                .toList();
+            List<MusicBrainzCreditsEnrichmentService.TargetTrackSpec> specs = new ArrayList<>(scope.size());
+            String label = null;
+            for (ProcessedRecord r : scope) {
+                if (label == null && r.album != null && !r.album.isBlank() && !"Unknown Album".equalsIgnoreCase(r.album)) {
+                    label = r.album;
+                }
+                specs.add(new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(
+                    r.filePath, r.targetFilePath, r.recordingId, r.title, r.mbMissingCredits));
+            }
+            if (label == null) {
+                label = new java.io.File(folderPath.trim()).getName();
+            }
+            request = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+                releaseId, folderPath.trim(), label, specs, false);
+        } else if (filePath != null && !filePath.isBlank()) {
+            if (processedRecordService == null) {
+                respond(resp, 503, Map.of("error", "mb.credits.enrich.unavailable"));
+                return;
+            }
+            List<ProcessedRecord> found = processedRecordService.resolveTargets(List.of(filePath.trim()), null, null);
+            if (found.isEmpty()) {
+                respond(resp, 404, Map.of("error", "item.not.found"));
+                return;
+            }
+            ProcessedRecord rec = found.get(0);
+            if (rec.status != ProcessedRecord.Status.SUCCESS) {
+                respond(resp, 400, Map.of("error", "mb.credits.release.missing"));
+                return;
+            }
+            String releaseId = creditsEnrichmentService.resolveReleaseIdForRecords(List.of(rec));
+            if (releaseId == null) {
+                respond(resp, 400, Map.of("error", "mb.credits.release.missing"));
+                return;
+            }
+            String label = (rec.title != null && !rec.title.isBlank()) ? rec.title : rec.fileName;
+            if (rec.album != null && !rec.album.isBlank() && !"Unknown Album".equalsIgnoreCase(rec.album)) {
+                label = rec.album + " · " + label;
+            }
+            MusicBrainzCreditsEnrichmentService.TargetTrackSpec spec =
+                new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(
+                    rec.filePath, rec.targetFilePath, rec.recordingId, rec.title, rec.mbMissingCredits);
+            request = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+                releaseId, rec.folderPath, label, List.of(spec), true);
+        } else {
+            respond(resp, 400, Map.of("error", "records.no.target"));
+            return;
+        }
+
+        OnlineSearchQueueService.EnqueueResult res = queueService.enqueueMbCreditsEnrich(request);
+        if (res == null || res.task() == null) {
+            respond(resp, 503, Map.of("error", "search.queue.closed"));
+            return;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("success", true);
+        payload.put("task", res.task());
+        payload.put("alreadyActive", res.alreadyActive());
+        respond(resp, 202, payload);
+    }
+
+    private Map<String, List<ProcessedRecord>> collectSiblingRecordsForRelease(MbContributionItem item, String relId) {
+        Map<String, List<ProcessedRecord>> byRecId = new LinkedHashMap<>();
+        if (processedRecordService == null || item == null || relId == null) {
+            return byRecId;
+        }
+        Set<String> folders = new LinkedHashSet<>();
+        if (item.getArchivedOutputDir() != null && !item.getArchivedOutputDir().isBlank()) {
+            folders.add(item.getArchivedOutputDir().trim());
+        }
+        if (item.getSourceRecordPaths() != null) {
+            for (String sp : item.getSourceRecordPaths()) {
+                if (sp == null || sp.isBlank()) continue;
+                File parent = new File(sp).getParentFile();
+                if (parent != null) folders.add(parent.getPath());
+            }
+        }
+        if (item.getDraft() != null && item.getDraft().getTracks() != null) {
+            for (MbContributionItem.ContributionTrack tr : item.getDraft().getTracks()) {
+                if (tr == null) continue;
+                if (tr.getSourceRecordPath() != null && !tr.getSourceRecordPath().isBlank()) {
+                    File parent = new File(tr.getSourceRecordPath()).getParentFile();
+                    if (parent != null) folders.add(parent.getPath());
+                }
+                if (tr.getLocalFilePath() != null && !tr.getLocalFilePath().isBlank()) {
+                    File parent = new File(tr.getLocalFilePath()).getParentFile();
+                    if (parent != null) folders.add(parent.getPath());
+                }
+            }
+        }
+        Set<String> seenFilePaths = new LinkedHashSet<>();
+        for (String folder : folders) {
+            List<ProcessedRecord> recs = processedRecordService.listFolderFiles(folder);
+            if (recs == null) continue;
+            for (ProcessedRecord r : recs) {
+                if (r == null || r.status != ProcessedRecord.Status.SUCCESS || r.filePath == null) continue;
+                String recRel = MusicBrainzArtistCache.normalizeValidMbid(r.mbReleaseId);
+                if (recRel != null && !relId.equals(recRel)) continue;
+                String recId = MusicBrainzArtistCache.normalizeValidMbid(r.recordingId);
+                if (recId == null) continue;
+                if (seenFilePaths.add(r.filePath)) {
+                    byRecId.computeIfAbsent(recId, k -> new ArrayList<>()).add(r);
+                }
+            }
+        }
+        return byRecId;
     }
 
     private String action(HttpServletRequest req) {

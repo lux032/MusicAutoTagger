@@ -156,6 +156,124 @@ public class OnlineIdentificationService implements AutoCloseable {
 
     public String activeProviderName() { return searchClient().name(); }
 
+    public record KnownReleaseCreditsResult(
+        Map<String, WebPageFetcher.FetchedPage> fetchedPages,
+        Map<String, WebSearchClient.Citation> citationPool,
+        boolean interrupted,
+        String providerName
+    ) { }
+
+    /**
+     * 针对已确定 MusicBrainz Release 的曲目执行幕后人员联网补全（兼容 Tavily 与 Native 两种模式）。
+     * {@code mbExistingByPath} 仅包含 MB 远端已有角色（用于跳过检索）；
+     * {@code localHintsByPath} 包含本地音频既有词曲编作为未核验线索提供给 LLM 查证公网出处。
+     */
+    public KnownReleaseCreditsResult enrichCreditsForKnownRelease(
+            ReviewItem.OnlineCandidate candidate,
+            Map<String, MusicMetadata> mbExistingByPath,
+            Map<String, MusicMetadata> localHintsByPath,
+            WebSearchClient.ProgressListener progress) throws Exception {
+        if (candidate == null || candidate.getTracks() == null || candidate.getTracks().isEmpty()) {
+            return new KnownReleaseCreditsResult(Map.of(), Map.of(), false, activeProviderName());
+        }
+        WebSearchClient client = searchClient();
+        if (!client.hasEnabledEndpoint()) {
+            throw new java.io.IOException("llm.web.search.unavailable");
+        }
+        boolean isTavily = "tavily".equalsIgnoreCase(client.name());
+        Map<String, WebSearchClient.Citation> citationPool = new LinkedHashMap<>();
+        Map<String, WebPageFetcher.FetchedPage> fetchedPages = new LinkedHashMap<>();
+        boolean interrupted = false;
+
+        if (isTavily) {
+            TrackCreditEnrichmentService.EnrichmentSummary summary = creditEnrichmentService.enrich(
+                candidate,
+                mbExistingByPath == null ? Map.of() : mbExistingByPath,
+                localHintsByPath == null ? Map.of() : localHintsByPath,
+                progress);
+            if (summary.fetchedPages() != null) {
+                fetchedPages.putAll(summary.fetchedPages());
+            }
+            if (summary.collectedCitations() != null) {
+                addCitationsToPool(citationPool, summary.collectedCitations());
+            }
+            interrupted = summary.interrupted();
+        } else {
+            checkInterrupted();
+            if (progress != null) {
+                progress.onProgress("CREDITS_ALBUM_SEARCH", 1, 1, 0, candidate.getTitle());
+            }
+            String creditPrompt = buildNativeCreditsFollowUpPrompt(candidate, mbExistingByPath, localHintsByPath);
+            WebSearchClient.SearchResponse creditResp = client.search(SYSTEM, creditPrompt, progress);
+            checkInterrupted();
+            addCitationsToPool(citationPool, creditResp.getCitations());
+            if (progress != null) {
+                progress.onProgress("CREDITS_VERIFYING", 1, 1, citationPool.size(), candidate.getTitle());
+            }
+            applyNativeCreditsFollowUp(candidate, creditResp, citationPool, fetchedPages);
+        }
+        // 确定性缺失角色掩码：剥离 MB 远端已有角色及伴奏曲目的作词角色，防止任何路径将跳过角色混入工作台或 MBID 解析
+        applyAllowedRoleMask(candidate, mbExistingByPath);
+        return new KnownReleaseCreditsResult(fetchedPages, citationPool, interrupted, client.name());
+    }
+
+    private static void applyAllowedRoleMask(ReviewItem.OnlineCandidate candidate,
+                                             Map<String, MusicMetadata> mbExistingByPath) {
+        if (candidate == null || candidate.getTracks() == null) return;
+        for (ReviewItem.OnlineTrack tr : candidate.getTracks()) {
+            if (tr == null) continue;
+            MusicMetadata base = (mbExistingByPath != null && tr.getMatchedFilePath() != null)
+                ? mbExistingByPath.get(tr.getMatchedFilePath()) : null;
+            boolean hasMbComp = base != null && ((base.getComposers() != null && !base.getComposers().isEmpty())
+                || (base.getComposer() != null && !base.getComposer().isBlank()));
+            boolean hasMbLyr = base != null && ((base.getLyricists() != null && !base.getLyricists().isEmpty())
+                || (base.getLyricist() != null && !base.getLyricist().isBlank()));
+            boolean hasMbArr = base != null && ((base.getArrangers() != null && !base.getArrangers().isEmpty())
+                || (base.getArranger() != null && !base.getArranger().isBlank()));
+            boolean instrumental = CreditEvidenceVerifier.isInstrumentalTrack(tr.getTitle(), null);
+
+            ReviewItem.TrackCreditDetail cd = tr.getCreditDetail();
+            if (hasMbComp) {
+                tr.setComposers(List.of());
+                if (cd != null) cd.setComposers(notSearchedField());
+            }
+            if (hasMbLyr || instrumental) {
+                tr.setLyricists(List.of());
+                if (cd != null) cd.setLyricists(notSearchedField());
+            }
+            if (hasMbArr) {
+                tr.setArrangers(List.of());
+                if (cd != null) cd.setArrangers(notSearchedField());
+            }
+        }
+    }
+
+    private static ReviewItem.CreditFieldResult notSearchedField() {
+        ReviewItem.CreditFieldResult f = new ReviewItem.CreditFieldResult();
+        f.setStatus(ReviewItem.CreditStatus.NOT_SEARCHED);
+        f.setNames(List.of());
+        f.setEvidence(List.of());
+        f.setCandidates(List.of());
+        return f;
+    }
+
+    /** 复用统一人物级 Artist MBID 三层解析器为已有 Release 补录的创作者解析与消歧 Artist MBID。 */
+    public OnlineEntityMbidResolver.ResolutionSummary resolveCreatorsForRelease(
+            ReviewItem.OnlineCandidate contextCandidate,
+            Map<String, Set<String>> creatorRolesByDisplayName,
+            Map<String, WebPageFetcher.FetchedPage> fetchedPages,
+            Map<String, WebSearchClient.Citation> citationPool,
+            OnlineEntityMbidResolver.ProgressCallback progress) {
+        if (entityMbidResolver == null) {
+            return new OnlineEntityMbidResolver.ResolutionSummary(Map.of(), 0, false);
+        }
+        MusicConfig.OnlineMbidSettings snapshot = config != null
+            ? config.getOnlineMbidSettings()
+            : MusicConfig.OnlineMbidSettings.defaults();
+        return entityMbidResolver.resolveCreatorsForRelease(
+            contextCandidate, creatorRolesByDisplayName, fetchedPages, citationPool, snapshot, progress);
+    }
+
     public record SearchProgress(
         int stepIndex,
         String stageCode,
@@ -942,16 +1060,49 @@ public class OnlineIdentificationService implements AutoCloseable {
     }
 
     private String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate) {
+        return buildNativeCreditsFollowUpPrompt(candidate, Map.of(), Map.of());
+    }
+
+    private String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate,
+                                                    Map<String, MusicMetadata> mbExistingByPath,
+                                                    Map<String, MusicMetadata> localHintsByPath) {
         StringBuilder sb = new StringBuilder();
         sb.append("Find the track-level songwriter/composer/lyricist/arranger credits for this exact confirmed release.\n")
           .append("ALBUM: ").append(nz(candidate.getTitle())).append('\n')
           .append("ARTIST: ").append(nz(candidate.getAlbumArtist() != null ? candidate.getAlbumArtist() : candidate.getArtist())).append('\n')
           .append("RELEASE_DATE: ").append(nz(candidate.getReleaseDate())).append('\n')
           .append("TRACKS:\n");
+        boolean hasHints = false;
         int i = 1;
         for (ReviewItem.OnlineTrack t : candidate.getTracks()) {
             sb.append(i++).append(". disc=").append(t.getDiscNo()).append(" track=").append(t.getTrackNo())
-              .append(" title=\"").append(nz(t.getTitle())).append("\"\n");
+              .append(" title=\"").append(nz(t.getTitle())).append("\"");
+            String pathKey = t.getMatchedFilePath();
+            MusicMetadata mbBase = (mbExistingByPath != null && pathKey != null) ? mbExistingByPath.get(pathKey) : null;
+            if (mbBase != null) {
+                List<String> present = new ArrayList<>(3);
+                if (hasRole(mbBase.getComposers(), mbBase.getComposer())) present.add("composers");
+                if (hasRole(mbBase.getLyricists(), mbBase.getLyricist())) present.add("lyricists");
+                if (hasRole(mbBase.getArrangers(), mbBase.getArranger())) present.add("arrangers");
+                if (!present.isEmpty()) {
+                    sb.append(" already_in_musicbrainz=").append(present);
+                }
+            }
+            MusicMetadata localHint = (localHintsByPath != null && pathKey != null) ? localHintsByPath.get(pathKey) : null;
+            if (localHint != null) {
+                List<String> h = new ArrayList<>(3);
+                if (hasRole(localHint.getComposers(), localHint.getComposer())) h.add("composers=" + joinRole(localHint.getComposers(), localHint.getComposer()));
+                if (hasRole(localHint.getLyricists(), localHint.getLyricist())) h.add("lyricists=" + joinRole(localHint.getLyricists(), localHint.getLyricist()));
+                if (hasRole(localHint.getArrangers(), localHint.getArranger())) h.add("arrangers=" + joinRole(localHint.getArrangers(), localHint.getArranger()));
+                if (!h.isEmpty()) {
+                    hasHints = true;
+                    sb.append(" unverified_local_hints={").append(String.join("; ", h)).append("}");
+                }
+            }
+            sb.append('\n');
+        }
+        if (hasHints) {
+            sb.append("NOTE: unverified_local_hints are clues from local audio file tags ONLY. Search public authoritative sources to verify them and return verbatim web evidence URLs/quotes; NEVER output a hint without real public web evidence.\n");
         }
         sb.append("Search official artist/label discography, press releases, lyric databases (Uta-Net/UtaTen/Lyrical Nonsense), YouTube descriptions, and VGMdb/OTOTOY.\n")
           .append("Return ONLY JSON: {\"tracks\":[{\"disc\":number,\"track\":number,\"title\":string,\"version_type\":string,")
@@ -961,6 +1112,22 @@ public class OnlineIdentificationService implements AutoCloseable {
           .append("\"candidates\":[{\"names\":[string],\"urls\":[string],\"quotes\":[string]}],\"notes\":string|null}.\n")
           .append("Follow all anti-hallucination, Instrumental no-lyricist, Remix arranger anti-inheritance, and Remixer!=Arranger rules.");
         return sb.toString();
+    }
+
+    private static boolean hasRole(List<String> list, String single) {
+        if (list != null) {
+            for (String s : list) {
+                if (s != null && !s.isBlank()) return true;
+            }
+        }
+        return single != null && !single.isBlank();
+    }
+
+    private static String joinRole(List<String> list, String single) {
+        if (list != null && !list.isEmpty()) {
+            return String.join(", ", list.stream().filter(s -> s != null && !s.isBlank()).map(String::trim).toList());
+        }
+        return single == null ? "" : single.trim();
     }
 
     private boolean applyNativeCreditsFollowUp(ReviewItem.OnlineCandidate targetCandidate,

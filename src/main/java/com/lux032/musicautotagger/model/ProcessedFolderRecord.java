@@ -57,4 +57,13 @@ public class ProcessedFolderRecord {
 
     /** 文件夹内最近一次处理时间（yyyy-MM-dd HH:mm:ss）。 */
     public String latestProcessedTime;
+
+    /** 文件夹内成功入库且标记为 MB 远端缺少幕后人员的曲目数。 */
+    public int mbMissingCreditsCount;
+    /** 文件夹内成功入库且已完成 MB 远端幕后人员检测的曲目数（含齐全与缺失，不含历史未检）。 */
+    public int mbMissingCreditsCheckedCount;
+    /** 文件夹内缺失幕后人员（或成功记录）关联的主要 MusicBrainz Release MBID。 */
+    public String primaryReleaseId;
+    /** 同 Release 若已存在活跃的幕后人员补录卡片，返回其 ID 供前端直达。 */
+    public String activeContributionId;
 }

@@ -6,6 +6,7 @@ import com.lux032.musicautotagger.model.ProcessedRecord;
 import com.lux032.musicautotagger.util.AudioFileOrdering;
 import com.lux032.musicautotagger.util.FileNameSanitizer;
 import com.lux032.musicautotagger.util.FileSystemUtils;
+import com.lux032.musicautotagger.util.MbMissingCreditsEvaluator;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.File;
@@ -53,6 +54,8 @@ public class ProcessedRecordService {
         new java.util.concurrent.ConcurrentHashMap<>();
     private RecoveryService recoveryService;
     private ReviewQueueService reviewQueueService;
+    /** 按 (mbReleaseId, archivedDirHint) 查找同 Release 活跃幕后人员补录卡片 ID（可选）。 */
+    private java.util.function.BiFunction<String, String, String> activeCreditsContributionLookup;
 
     public ProcessedRecordService(MusicConfig config, ProcessedFileLogger logger,
                                   FolderAlbumCache folderAlbumCache, CoverArtService coverArtService,
@@ -80,6 +83,10 @@ public class ProcessedRecordService {
 
     public void setReviewQueueService(ReviewQueueService reviewQueueService) {
         this.reviewQueueService = reviewQueueService;
+    }
+
+    public void setActiveCreditsContributionLookup(java.util.function.BiFunction<String, String, String> lookup) {
+        this.activeCreditsContributionLookup = lookup;
     }
 
     /** 分页查询，并为当前页补充文件是否存在等信息。 */
@@ -709,6 +716,11 @@ public class ProcessedRecordService {
             }
         }
         r.inMonitorDirectory = inside;
+        if (activeCreditsContributionLookup != null && r.mbReleaseId != null && !r.mbReleaseId.isBlank()) {
+            String dirHint = r.targetFilePath != null && !r.targetFilePath.isBlank()
+                ? new File(r.targetFilePath).getParent() : null;
+            r.activeContributionId = activeCreditsContributionLookup.apply(r.mbReleaseId, dirHint);
+        }
     }
 
     // ==================== 按文件夹聚合 ====================
@@ -735,6 +747,8 @@ public class ProcessedRecordService {
         final Set<String> discNames = new LinkedHashSet<>();
         final Map<String, Integer> albumFreq = new LinkedHashMap<>();
         final Map<String, Integer> artistFreq = new LinkedHashMap<>();
+        final Map<String, Integer> missingReleaseFreq = new LinkedHashMap<>();
+        final Map<String, Integer> releaseFreq = new LinkedHashMap<>();
 
         FolderGroup(ProcessedFolderRecord summary) {
             this.summary = summary;
@@ -758,8 +772,10 @@ public class ProcessedRecordService {
         String lowerKw = kw == null ? null : kw.toLowerCase(Locale.ROOT);
 
         List<FolderGroup> base = new ArrayList<>();
+        boolean missingOnly = query != null && query.missingMbCreditsOnly;
         for (FolderGroup g : allGroups) {
             if (album != null && !folderHasAlbum(g, album)) continue;
+            if (missingOnly && g.summary.mbMissingCreditsCount <= 0) continue;
             if (lowerKw != null && !folderMatchesKeyword(g, lowerKw)) continue;
             base.add(g);
         }
@@ -821,6 +837,19 @@ public class ProcessedRecordService {
                 if (isValidArtist(r.artist)) {
                     g.artistFreq.merge(r.artist.trim(), 1, Integer::sum);
                 }
+                String relId = MusicBrainzArtistCache.normalizeValidMbid(r.mbReleaseId);
+                if (relId != null) {
+                    g.releaseFreq.merge(relId, 1, Integer::sum);
+                }
+                if (MbMissingCreditsEvaluator.isEvaluated(r.mbMissingCredits)) {
+                    s.mbMissingCreditsCheckedCount++;
+                    if (MbMissingCreditsEvaluator.isMissing(r.mbMissingCredits)) {
+                        s.mbMissingCreditsCount++;
+                        if (relId != null) {
+                            g.missingReleaseFreq.merge(relId, 1, Integer::sum);
+                        }
+                    }
+                }
             } else if (r.status == ProcessedRecord.Status.FAILED) {
                 s.failedCount++;
             } else {
@@ -844,6 +873,8 @@ public class ProcessedRecordService {
             s.primaryAlbum = s.albums.isEmpty() ? null : s.albums.get(0);
             s.artists = sortByFrequency(g.artistFreq);
             s.primaryArtist = s.artists.isEmpty() ? null : s.artists.get(0);
+            List<String> preferredRel = sortByFrequency(!g.missingReleaseFreq.isEmpty() ? g.missingReleaseFreq : g.releaseFreq);
+            s.primaryReleaseId = preferredRel.isEmpty() ? null : preferredRel.get(0);
 
             if (s.failedCount > 0) {
                 s.status = ProcessedRecord.Status.FAILED;
@@ -887,6 +918,16 @@ public class ProcessedRecordService {
         pickCover(group.records, s.primaryAlbum, s);
         if (s.coverReleaseGroupId == null || s.coverPath == null) {
             pickCover(group.records, null, s);
+        }
+        if (activeCreditsContributionLookup != null && s.primaryReleaseId != null && !s.primaryReleaseId.isBlank()) {
+            String dirHint = null;
+            for (ProcessedRecord r : group.records) {
+                if (r.status == ProcessedRecord.Status.SUCCESS && r.targetFilePath != null && !r.targetFilePath.isBlank()) {
+                    dirHint = new File(r.targetFilePath).getParent();
+                    break;
+                }
+            }
+            s.activeContributionId = activeCreditsContributionLookup.apply(s.primaryReleaseId, dirHint);
         }
     }
 

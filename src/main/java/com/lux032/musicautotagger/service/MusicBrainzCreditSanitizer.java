@@ -117,10 +117,51 @@ public final class MusicBrainzCreditSanitizer {
             suggestedCreditedAs = cleanName;
         }
 
-        boolean needsVerification = "ONLINE_PROBABLE".equalsIgnoreCase(creditSource);
+        boolean needsVerification = "ONLINE_PROBABLE".equalsIgnoreCase(creditSource)
+            || "LOCAL".equalsIgnoreCase(creditSource);
         return new SanitizedCreditPerson(
             raw, cleanName, affiliationNote, mbid, canonical, disambiguation,
             artistUrl, suggestedCreditedAs, creditSource, needsVerification);
+    }
+
+    /** 针对已有 Release 幕后人员补录：过滤掉 MB 远端已存在的同角色同创作者，仅输出尚缺的新增关系。 */
+    private static List<SanitizedCreditPerson> filterAlreadyOnMusicBrainz(
+            List<SanitizedCreditPerson> candidates,
+            List<String> mbExistingNames,
+            Map<String, MbContributionItem.EntityMbidRef> mbids) {
+        if (candidates == null || candidates.isEmpty() || mbExistingNames == null || mbExistingNames.isEmpty()) {
+            return candidates == null ? List.of() : candidates;
+        }
+        Set<String> existingKeys = new LinkedHashSet<>();
+        Set<String> existingMbids = new LinkedHashSet<>();
+        for (String name : mbExistingNames) {
+            String key = MusicBrainzArtistCache.normalizePersonKey(name);
+            if (!key.isEmpty()) {
+                existingKeys.add(key);
+                if (mbids != null) {
+                    MbContributionItem.EntityMbidRef ref = mbids.get(key);
+                    String refMbid = ref == null ? null : MusicBrainzArtistCache.normalizeValidMbid(ref.getMbid());
+                    if (refMbid != null) existingMbids.add(refMbid);
+                }
+            }
+        }
+        List<SanitizedCreditPerson> filtered = new ArrayList<>(candidates.size());
+        for (SanitizedCreditPerson p : candidates) {
+            if (p == null) continue;
+            if (p.mbid() != null && existingMbids.contains(p.mbid())) {
+                continue;
+            }
+            String rawKey = MusicBrainzArtistCache.normalizePersonKey(p.rawName());
+            String cleanKey = MusicBrainzArtistCache.normalizePersonKey(p.cleanName());
+            String canonKey = MusicBrainzArtistCache.normalizePersonKey(p.canonicalName());
+            if ((!rawKey.isEmpty() && existingKeys.contains(rawKey))
+                    || (!cleanKey.isEmpty() && existingKeys.contains(cleanKey))
+                    || (!canonKey.isEmpty() && existingKeys.contains(canonKey))) {
+                continue;
+            }
+            filtered.add(p);
+        }
+        return List.copyOf(filtered);
     }
 
     private static boolean isLikelyAffiliationSuffix(String raw, String base, String inside, String canonical) {
@@ -180,6 +221,15 @@ public final class MusicBrainzCreditSanitizer {
                 List<SanitizedCreditPerson> composers = sanitizeRoleList(tr.getComposers(), tr.getComposerSource(), mbids);
                 List<SanitizedCreditPerson> lyricists = sanitizeRoleList(tr.getLyricists(), tr.getLyricistSource(), mbids);
                 List<SanitizedCreditPerson> arrangers = sanitizeRoleList(tr.getArrangers(), tr.getArrangerSource(), mbids);
+                if (item.isCreditsEnrichment()) {
+                    // 严格按 MB 远端缺失角色门控：远端已存在的角色（或伴奏豁免的作词）绝不重复输出到补录参考卡/预填包
+                    composers = isRoleMissingOnMb(tr.getMbExistingComposers(), tr.getMbMissingRoles(), 'C')
+                        ? filterAlreadyOnMusicBrainz(composers, tr.getMbExistingComposers(), mbids) : List.of();
+                    lyricists = isRoleMissingOnMb(tr.getMbExistingLyricists(), tr.getMbMissingRoles(), 'L')
+                        ? filterAlreadyOnMusicBrainz(lyricists, tr.getMbExistingLyricists(), mbids) : List.of();
+                    arrangers = isRoleMissingOnMb(tr.getMbExistingArrangers(), tr.getMbMissingRoles(), 'A')
+                        ? filterAlreadyOnMusicBrainz(arrangers, tr.getMbExistingArrangers(), mbids) : List.of();
+                }
                 if (!composers.isEmpty() || !lyricists.isEmpty() || !arrangers.isEmpty()) {
                     anyCredits = true;
                 }
@@ -219,6 +269,26 @@ public final class MusicBrainzCreditSanitizer {
             }
         }
         return new WorksGuide(releaseId, editUrl, List.copyOf(guides), anyCredits);
+    }
+
+    private static boolean isRoleMissingOnMb(List<String> mbExisting, String mbMissingRoles, char roleCode) {
+        if (mbExisting != null && !mbExisting.isEmpty()) {
+            return false;
+        }
+        String norm = com.lux032.musicautotagger.util.MbMissingCreditsEvaluator.normalizeEncoded(mbMissingRoles);
+        if (norm == null) {
+            // 未评估过缺失集合时，仅在远端已有列表为空时允许输出
+            return true;
+        }
+        if ("NONE".equals(norm)) {
+            return false;
+        }
+        for (String token : norm.split(",")) {
+            if (token.trim().length() == 1 && token.trim().charAt(0) == roleCode) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isEmpty(List<String> list) {

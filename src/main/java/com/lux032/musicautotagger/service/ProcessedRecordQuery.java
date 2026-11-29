@@ -35,6 +35,8 @@ public class ProcessedRecordQuery {
     public ProcessedRecord.Status status;
     /** 精确匹配的专辑名，null 表示不限。 */
     public String album;
+    /** true 时仅返回 MusicBrainz 远端缺少幕后人员的记录（或包含缺失曲目的文件夹）。 */
+    public boolean missingMbCreditsOnly = false;
     public Sort sort = Sort.TIME_DESC;
     public int offset = 0;
     public int limit = 50;

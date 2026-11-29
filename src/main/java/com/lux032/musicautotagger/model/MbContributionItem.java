@@ -15,6 +15,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @Data
 public class MbContributionItem {
 
+    public enum Kind {
+        /** 缺失专辑/版本回馈（新建 Release / Case A 关联 / CAA / AcoustID） */
+        RELEASE_SUBMISSION,
+        /** 已有 MusicBrainz Release 的幕后人员补录（词曲编核对、本地写回与 Works 回传） */
+        CREDITS_ENRICHMENT
+    }
+
     public enum Status {
         /** 正在执行 MusicBrainz 存在性预检 */
         CHECKING,
@@ -46,9 +53,13 @@ public class MbContributionItem {
     }
 
     private String id;
+    /** 条目类型：旧版持久化 JSON 缺省时经 {@link #effectiveKind()} 视为 RELEASE_SUBMISSION。 */
+    private Kind kind = Kind.RELEASE_SUBMISSION;
     private String reviewItemId;
     private String archivedOutputDir;
     private List<String> archivedFilePaths = new CopyOnWriteArrayList<>();
+    /** 关联的处理记录主键 file_path 列表（供 CREDITS_ENRICHMENT 复检 MB 远端后同步消标）。 */
+    private List<String> sourceRecordPaths = new CopyOnWriteArrayList<>();
 
     private Status status = Status.CHECKING;
     private CheckCase checkCase;
@@ -92,8 +103,26 @@ public class MbContributionItem {
     private List<String> acoustIdSubmittedRecordingIds = new CopyOnWriteArrayList<>();
     private String acoustIdLastError;
 
+    // CREDITS_ENRICHMENT 专属状态（与 MB 回传解耦的本地写回与远端复检状态）
+    private long localCreditsWrittenAt;
+    private int localCreditsWrittenCount;
+    private long remoteCreditsCheckedAt;
+    private int remainingMissingTrackCount;
+
+    public Kind effectiveKind() {
+        return kind == null ? Kind.RELEASE_SUBMISSION : kind;
+    }
+
+    public boolean isCreditsEnrichment() {
+        return effectiveKind() == Kind.CREDITS_ENRICHMENT;
+    }
+
     public void setArchivedFilePaths(List<String> archivedFilePaths) {
         this.archivedFilePaths = copyOnWrite(archivedFilePaths);
+    }
+
+    public void setSourceRecordPaths(List<String> sourceRecordPaths) {
+        this.sourceRecordPaths = copyOnWrite(sourceRecordPaths);
     }
 
     public void setExistingGroupReleases(List<ExistingReleaseSummary> existingGroupReleases) {
@@ -109,7 +138,11 @@ public class MbContributionItem {
     }
 
     public void ensureThreadSafeCollections() {
+        if (this.kind == null) {
+            this.kind = Kind.RELEASE_SUBMISSION;
+        }
         this.archivedFilePaths = copyOnWrite(this.archivedFilePaths);
+        this.sourceRecordPaths = copyOnWrite(this.sourceRecordPaths);
         this.existingGroupReleases = copyOnWrite(this.existingGroupReleases);
         this.backfilledTracks = copyOnWrite(this.backfilledTracks);
         this.acoustIdSubmittedRecordingIds = copyOnWrite(this.acoustIdSubmittedRecordingIds);
@@ -199,6 +232,28 @@ public class MbContributionItem {
         private List<String> arrangerEvidenceUrls = new CopyOnWriteArrayList<>();
         private List<String> arrangerEvidenceQuotes = new CopyOnWriteArrayList<>();
 
+        // CREDITS_ENRICHMENT 逐轨多源对照数据
+        /** 对应 processed_files.file_path（便于复检时精准同步消标）。 */
+        private String sourceRecordPath;
+        /** MusicBrainz 远端已有的词/曲/编（只读基线，不覆盖且在 Works 预填时过滤去重）。 */
+        private List<String> mbExistingComposers = new CopyOnWriteArrayList<>();
+        private List<String> mbExistingLyricists = new CopyOnWriteArrayList<>();
+        private List<String> mbExistingArrangers = new CopyOnWriteArrayList<>();
+        /** 本地音频文件既有词/曲/编（仅作 AI 检索线索与人工采纳候选，不直接标为 verified）。 */
+        private List<String> localHintComposers = new CopyOnWriteArrayList<>();
+        private List<String> localHintLyricists = new CopyOnWriteArrayList<>();
+        private List<String> localHintArrangers = new CopyOnWriteArrayList<>();
+        /** 完整五态核验明细（含 verified/probable/conflict、冲突 candidates 与引文）。 */
+        private ReviewItem.TrackCreditDetail onlineCreditDetail;
+        /** MusicBrainz 远端当前缺失角色编码（"NONE" 或 "C,L,A" 等）。 */
+        private String mbMissingRoles;
+        /** 是否已执行过 LLM 联网补全（单曲补全合并到整专卡片时区分未检索音轨）。 */
+        private boolean enriched;
+        /** 用户在工作台手工清空某角色（用于本地写回显式清除标签）。 */
+        private boolean clearComposer;
+        private boolean clearLyricist;
+        private boolean clearArranger;
+
         public void setArtists(List<String> artists) { this.artists = copyOnWrite(artists); }
         public void setComposers(List<String> composers) { this.composers = copyOnWrite(composers); }
         public void setLyricists(List<String> lyricists) { this.lyricists = copyOnWrite(lyricists); }
@@ -211,6 +266,12 @@ public class MbContributionItem {
         public void setLyricistEvidenceQuotes(List<String> quotes) { this.lyricistEvidenceQuotes = copyOnWrite(quotes); }
         public void setArrangerEvidenceUrls(List<String> urls) { this.arrangerEvidenceUrls = copyOnWrite(urls); }
         public void setArrangerEvidenceQuotes(List<String> quotes) { this.arrangerEvidenceQuotes = copyOnWrite(quotes); }
+        public void setMbExistingComposers(List<String> list) { this.mbExistingComposers = copyOnWrite(list); }
+        public void setMbExistingLyricists(List<String> list) { this.mbExistingLyricists = copyOnWrite(list); }
+        public void setMbExistingArrangers(List<String> list) { this.mbExistingArrangers = copyOnWrite(list); }
+        public void setLocalHintComposers(List<String> list) { this.localHintComposers = copyOnWrite(list); }
+        public void setLocalHintLyricists(List<String> list) { this.localHintLyricists = copyOnWrite(list); }
+        public void setLocalHintArrangers(List<String> list) { this.localHintArrangers = copyOnWrite(list); }
 
         public void ensureThreadSafeCollections() {
             this.artists = copyOnWrite(this.artists);
@@ -225,6 +286,12 @@ public class MbContributionItem {
             this.lyricistEvidenceQuotes = copyOnWrite(this.lyricistEvidenceQuotes);
             this.arrangerEvidenceUrls = copyOnWrite(this.arrangerEvidenceUrls);
             this.arrangerEvidenceQuotes = copyOnWrite(this.arrangerEvidenceQuotes);
+            this.mbExistingComposers = copyOnWrite(this.mbExistingComposers);
+            this.mbExistingLyricists = copyOnWrite(this.mbExistingLyricists);
+            this.mbExistingArrangers = copyOnWrite(this.mbExistingArrangers);
+            this.localHintComposers = copyOnWrite(this.localHintComposers);
+            this.localHintLyricists = copyOnWrite(this.localHintLyricists);
+            this.localHintArrangers = copyOnWrite(this.localHintArrangers);
         }
     }
 
@@ -249,11 +316,16 @@ public class MbContributionItem {
         private List<ContributionTrack> tracks = new CopyOnWriteArrayList<>();
         /** 规范化人名键 -> 已核验/人工选定的实体 MBID 引用 */
         private Map<String, EntityMbidRef> entityMbids = new ConcurrentHashMap<>();
+        /** 规范化人名键 -> 完整三层解析明细（含 AMBIGUOUS 同名候选、UNRESOLVED 与人工覆盖状态） */
+        private Map<String, ReviewItem.EntityMbidResolution> entityMbidResolutions = new ConcurrentHashMap<>();
 
         public void setAlbumArtists(List<String> albumArtists) { this.albumArtists = copyOnWrite(albumArtists); }
         public void setSourceUrls(List<SourceUrlEntry> sourceUrls) { this.sourceUrls = copyOnWrite(sourceUrls); }
         public void setTracks(List<ContributionTrack> tracks) { this.tracks = copyOnWrite(tracks); }
         public void setEntityMbids(Map<String, EntityMbidRef> entityMbids) { this.entityMbids = concurrentMap(entityMbids); }
+        public void setEntityMbidResolutions(Map<String, ReviewItem.EntityMbidResolution> map) {
+            this.entityMbidResolutions = concurrentMap(map);
+        }
 
         public void ensureThreadSafeCollections() {
             this.albumArtists = copyOnWrite(this.albumArtists);
@@ -263,6 +335,7 @@ public class MbContributionItem {
                 if (t != null) t.ensureThreadSafeCollections();
             }
             this.entityMbids = concurrentMap(this.entityMbids);
+            this.entityMbidResolutions = concurrentMap(this.entityMbidResolutions);
         }
     }
 
@@ -324,6 +397,7 @@ public class MbContributionItem {
         stats.put("completed", 0);
         stats.put("dismissed", 0);
         stats.put("checkFailed", 0);
+        stats.put("creditsEnrichment", 0);
         stats.put("actionable", 0);
         stats.put("total", 0);
         return stats;

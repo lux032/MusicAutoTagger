@@ -235,7 +235,10 @@ public class WebServer {
         if (recoveryService != null) {
             recoverySlot.setDelegate(new RecoveryServlet(recoveryService));
             searchQueueSlot.setDelegate(new SearchQueueServlet(
-                recoveryService.getSearchQueueService(), recoveryService));
+                recoveryService.getSearchQueueService(), recoveryService,
+                recordService,
+                lifecycleManager == null ? null : lifecycleManager.getCreditsEnrichmentService(),
+                lifecycleManager == null ? null : lifecycleManager.getContributionService()));
         } else {
             recoverySlot.setDelegate(new NotAvailableServlet());
             searchQueueSlot.setDelegate(new NotAvailableServlet());

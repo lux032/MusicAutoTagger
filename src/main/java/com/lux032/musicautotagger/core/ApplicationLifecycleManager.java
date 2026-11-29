@@ -69,6 +69,7 @@ public class ApplicationLifecycleManager {
     private RecoveryService recoveryService;
     private ProcessedRecordService processedRecordService;
     private MusicBrainzContributionService contributionService;
+    private MusicBrainzCreditsEnrichmentService creditsEnrichmentService;
     
     public ApplicationLifecycleManager(MusicConfig config) {
         this(config, Paths.get("config.properties"),
@@ -235,6 +236,14 @@ public class ApplicationLifecycleManager {
             fingerprintService, reviewQueueService, fileSystemUtils);
         recoveryService.setContributionService(contributionService);
 
+        // MusicBrainz 已有 Release 幕后人员补全服务（接入统一 LLM 搜索队列）
+        creditsEnrichmentService = new MusicBrainzCreditsEnrichmentService(
+            config, musicBrainzClient, tagWriter, processedLogger,
+            recoveryService.getOnlineIdentificationService(), contributionStore);
+        if (recoveryService.getSearchQueueService() != null) {
+            recoveryService.getSearchQueueService().setMbCreditsEnrichmentService(creditsEnrichmentService);
+        }
+
         // 启动期历史分裂处理记录幂等对账（必须在文件监控扫描启动前执行，任何异常仅告警不阻断启动）
         try {
             new RecoveryRecordReconciler(config, processedLogger, reviewQueueService).reconcile();
@@ -273,6 +282,10 @@ public class ApplicationLifecycleManager {
             coverArtService, fileSystemUtils, () -> fileMonitor);
         processedRecordService.setRecoveryService(recoveryService);
         processedRecordService.setReviewQueueService(reviewQueueService);
+        processedRecordService.setActiveCreditsContributionLookup((relId, dirHint) ->
+            contributionStore.findActiveCreditsEnrichmentByReleaseId(relId, dirHint)
+                .map(com.lux032.musicautotagger.model.MbContributionItem::getId)
+                .orElse(null));
 
         // 所有核心服务初始化完毕后再补跑上次关机前未执行的自动搜索任务，避免初始化失败时后台线程已提前启动
         for (com.lux032.musicautotagger.model.ReviewItem pendingItem
@@ -389,6 +402,8 @@ public class ApplicationLifecycleManager {
         reviewQueueService = null;
         reviewResolutionService = null;
         processedRecordService = null;
+        creditsEnrichmentService = null;
+        contributionService = null;
         processedLogger = null;
         databaseService = null;
     }

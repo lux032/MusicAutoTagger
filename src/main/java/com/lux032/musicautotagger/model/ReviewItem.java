@@ -288,6 +288,8 @@ public class ReviewItem {
         private String title;
         private String album;
         private String releaseGroupId;
+        private String mbReleaseId;
+        private String mbMissingCredits;
         private boolean recoverySource;
         private boolean reprocessSource;
     }

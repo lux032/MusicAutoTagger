@@ -99,6 +99,11 @@ public class MusicMetadata {
     // Fields specific to MusicBrainzClient
     private String releaseGroupId;
     private String releaseId;  // 具体的 Release ID，用于确保版本一致性
+    /**
+     * MusicBrainz 远端幕后人员缺失标记（在合并本地源文件标签之前独立计算）：
+     * null=未检测/非 MB 匹配；"NONE"=MB 远端完整；"C,L,A" 等=MB 远端缺失的角色集合。
+     */
+    private String mbMissingCredits;
     private String coverArtUrl;
     private int score;
     private int trackCount;
@@ -167,6 +172,7 @@ public class MusicMetadata {
         copy.extraTrack = extraTrack;
         copy.releaseGroupId = releaseGroupId;
         copy.releaseId = releaseId;
+        copy.mbMissingCredits = mbMissingCredits;
         copy.coverArtUrl = coverArtUrl;
         copy.score = score;
         copy.trackCount = trackCount;

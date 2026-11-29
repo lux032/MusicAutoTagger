@@ -145,7 +145,9 @@ public class AlbumBatchProcessor {
                     metadata.getAlbum(),
                     // 封面缓存以 Release Group ID 为 key，记下来仪表板才能直接从缓存取缩略图
                     metadata.getReleaseGroupId(),
-                    writeResult.getTargetFile() == null ? null : writeResult.getTargetFile().getAbsolutePath()
+                    writeResult.getTargetFile() == null ? null : writeResult.getTargetFile().getAbsolutePath(),
+                    metadata.getReleaseId(),
+                    metadata.getMbMissingCredits()
                 );
 
                 if (!recoveryWorkspaceActive && writeResult.getTargetFile() != null

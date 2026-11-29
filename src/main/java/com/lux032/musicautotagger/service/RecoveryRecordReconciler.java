@@ -250,7 +250,9 @@ public class RecoveryRecordReconciler {
                     targetPath,
                     origTime,
                     delOutput,
-                    List.of()
+                    List.of(),
+                    outRec.mbReleaseId,
+                    outRec.mbMissingCredits
                 ));
                 plannedMerged++;
             } else if (Files.notExists(monPath)) {

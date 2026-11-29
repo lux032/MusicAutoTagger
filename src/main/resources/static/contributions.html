@@ -11,6 +11,7 @@
     <script src="errors.js?v=2"></script>
     <script src="api.js?v=1"></script>
     <script src="shell.js?v=3"></script>
+    <script src="search-queue.js?v=4"></script>
     <style>
         .main { padding-bottom: 28px; }
         .page-head { margin-bottom: 16px; }
@@ -195,6 +196,53 @@
         .rg-release-list li { margin: 2px 0; }
         .checkbox-line { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; cursor: pointer; }
         .action-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+        /* 已有 Release 幕后人员补录工作台 */
+        .ce-track-list { display: flex; flex-direction: column; gap: 12px; }
+        .ce-track {
+            border: 1px solid var(--border); border-radius: var(--radius-sm);
+            background: var(--bg-soft); padding: 12px; display: flex; flex-direction: column; gap: 10px;
+        }
+        .ce-track-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .ce-role-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+        .ce-role-card {
+            border: 1px solid var(--border); border-radius: var(--radius-sm);
+            background: var(--surface); padding: 10px; display: flex; flex-direction: column; gap: 7px;
+        }
+        .ce-role-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+        .ce-role-input-row { display: flex; gap: 6px; align-items: center; }
+        .ce-role-input-row input {
+            flex: 1 1 auto; min-width: 0; height: 32px; padding: 0 9px;
+            border: 1px solid var(--border); border-radius: var(--radius-sm);
+            background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px;
+        }
+        .ce-role-input-row input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+        .ce-role-input-row input.is-cleared { background: var(--danger-soft); border-color: #fecaca; color: var(--danger); }
+        .ce-meta-line { font-size: 12px; color: var(--text-soft); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .ce-evidence-box {
+            font-size: 11.5px; color: var(--text-mute); border-top: 1px dashed var(--border);
+            padding-top: 6px; display: flex; flex-direction: column; gap: 3px; word-break: break-all;
+        }
+        .ce-conflict-box {
+            background: var(--warn-soft); border: 1px solid #fcd39d; border-radius: var(--radius-sm);
+            padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+        }
+        .ce-conflict-opt { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 4px; border-top: 1px dashed rgba(180,105,14,.25); }
+        .ce-conflict-opt:first-of-type { border-top: 0; padding-top: 0; }
+        .ce-mbid-list { display: flex; flex-direction: column; gap: 8px; }
+        .ce-mbid-row {
+            border: 1px solid var(--border); border-radius: var(--radius-sm);
+            background: var(--surface); padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
+        }
+        .ce-mbid-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
+        .ce-mbid-cands { display: flex; flex-wrap: wrap; gap: 6px; }
+        .ce-cand-btn {
+            border: 1px solid var(--border-strong); background: var(--bg-soft); color: var(--text);
+            border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px; cursor: pointer;
+            display: inline-flex; align-items: center; gap: 5px;
+        }
+        .ce-cand-btn:hover { border-color: var(--primary); color: var(--primary-dark); background: var(--primary-soft); }
+        .ce-cand-btn.selected { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-dark); font-weight: 600; }
     </style>
 </head>
 <body>
@@ -292,7 +340,7 @@
     const esc = AppUI.escapeHtml;
     const toast = (msg, isError) => AppUI.toast(msg, { isError: !!isError, duration: 4500 });
 
-    const FILTERS = ['ACTIONABLE', 'READY_TO_SEED', 'EXISTING_MATCH', 'LINKED', 'COMPLETED', 'DISMISSED', 'ALL'];
+    const FILTERS = ['ACTIONABLE', 'CREDITS_ENRICHMENT', 'READY_TO_SEED', 'EXISTING_MATCH', 'LINKED', 'COMPLETED', 'DISMISSED', 'ALL'];
 
     const state = {
         csrf: null,
@@ -304,8 +352,49 @@
         detail: null,
         listSeq: 0,
         itemSeq: 0,
-        searchTimer: null
+        searchTimer: null,
+        creditsDirty: false,
+        dirtyCardId: null,
+        dirtyRoles: new Set(),
+        dirtyRoleNames: {},
+        dirtyConflictIndices: {},
+        dirtyMbidOverrides: {}
     };
+
+    function resetCreditsDirty(cardId) {
+        state.creditsDirty = false;
+        state.dirtyCardId = cardId || null;
+        state.dirtyRoles = new Set();
+        state.dirtyRoleNames = {};
+        state.dirtyConflictIndices = {};
+        state.dirtyMbidOverrides = {};
+    }
+
+    function markCreditsDirty(cardId) {
+        if (state.dirtyCardId !== cardId) {
+            resetCreditsDirty(cardId);
+        }
+        state.creditsDirty = true;
+    }
+
+    function hasUnsavedCreditsFor(cardId) {
+        return !!(state.creditsDirty && cardId && state.dirtyCardId === cardId);
+    }
+
+    function isCreditsEnrichment(item) {
+        return !!(item && item.kind === 'CREDITS_ENRICHMENT');
+    }
+
+    function normalizePersonKeyClient(raw) {
+        if (!raw) return '';
+        return String(raw).normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+    }
+
+    function formatMissingRolesText(code) {
+        if (!code || String(code).trim().toUpperCase() === 'NONE') return '';
+        return String(code).split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+            .map(ch => t('records.mb.role.' + ch, ch)).join('/');
+    }
 
     function mapError(code, data) {
         const base = AppErrors.humanError(code);
@@ -368,6 +457,7 @@
         const s = state.stats || {};
         switch (key) {
             case 'ACTIONABLE': return Number(s.actionable) || 0;
+            case 'CREDITS_ENRICHMENT': return Number(s.creditsEnrichment) || 0;
             case 'READY_TO_SEED': return Number(s.readyToSeed) || 0;
             case 'EXISTING_MATCH': return Number(s.existingMatch) || 0;
             case 'LINKED': return Number(s.linked) || 0;
@@ -405,14 +495,17 @@
             const active = it.id === state.selectedId ? ' active' : '';
             const sub = [it.albumArtist, it.releaseDate, it.mediaFormat].filter(Boolean).join(' · ');
             const stLabel = t('contrib.status.' + (it.status || 'CHECKING'), it.status || '');
-            const caseLabel = it.checkCase ? t('contrib.case.' + it.checkCase, it.checkCase) : '';
+            const isCredits = isCreditsEnrichment(it);
+            const caseLabel = !isCredits && it.checkCase ? t('contrib.case.' + it.checkCase, it.checkCase) : '';
             return `
                 <button type="button" class="q-item${active}" data-id="${esc(it.id)}">
                     <div class="q-title">${esc(it.title || it.archivedOutputDir || it.id)}</div>
                     <div class="q-sub">${esc(sub || '-')}</div>
                     <div class="q-tags">
+                        ${isCredits ? `<span class="pill warn">${esc(t('contrib.kind.CREDITS_ENRICHMENT'))}</span>` : ''}
                         <span class="pill ${statusPillClass(it.status)}">${esc(stLabel)}</span>
                         ${caseLabel ? `<span class="pill">${esc(caseLabel)}</span>` : ''}
+                        ${isCredits && it.remainingMissingTrackCount > 0 ? `<span class="pill warn">${esc(tf('records.mb.missing.folder.badge', it.remainingMissingTrackCount, it.trackCount || it.remainingMissingTrackCount))}</span>` : ''}
                         <span class="pill">${esc(tf('contrib.meta.tracks', it.trackCount || 0))}</span>
                     </div>
                 </button>
@@ -423,10 +516,15 @@
         });
     }
 
-    async function loadList(keepSelectedId, openMobileDetail) {
+    async function loadList(keepSelectedId, openMobileDetail, preserveDirtyDetail) {
         const seq = ++state.listSeq;
         const params = new URLSearchParams();
-        params.set('status', state.status);
+        if (state.status === 'CREDITS_ENRICHMENT') {
+            params.set('kind', 'CREDITS_ENRICHMENT');
+            params.set('status', 'ACTIONABLE');
+        } else {
+            params.set('status', state.status);
+        }
         if (state.query) params.set('q', state.query);
         try {
             const data = await api('/api/mb-contributions/list?' + params.toString());
@@ -438,6 +536,9 @@
             }
             renderQueue();
             const targetId = keepSelectedId || state.selectedId;
+            if (preserveDirtyDetail && targetId && hasUnsavedCreditsFor(targetId)) {
+                return;
+            }
             if (targetId && state.items.some(x => x.id === targetId)) {
                 await selectItem(targetId, !openMobileDetail);
             } else if (targetId && keepSelectedId) {
@@ -683,52 +784,10 @@
         return rows;
     }
 
-    function renderStep3(detail) {
-        const item = detail.item;
-        const linked = !!item.linkedReleaseId;
-        const cg = detail.coverGuide || {};
+    function renderWorksPanel(detail, hintKey) {
         const wg = detail.worksGuide || {};
         const worksTracks = Array.isArray(wg.tracks) ? wg.tracks : [];
-        const caaSeededHref = safeExternalUrl(cg.addCoverArtSeededUrl);
-        const caaBaseHref = safeExternalUrl(cg.addCoverArtBaseUrl);
-        const caaHref = caaSeededHref || caaBaseHref;
-        const pubImgHref = safeExternalUrl(cg.publicHighResUrl);
         const relEditHref = safeExternalUrl(wg.editRelationshipsUrl);
-
-        let caaBody = `
-            <div class="hint-text">${esc(t('contrib.step3.caa.none'))}</div>
-            ${caaBaseHref ? `<div class="action-row"><a class="btn ghost sm" href="${esc(caaBaseHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.open'))}</a></div>` : ''}
-        `;
-        if (cg.publicHighResUrl) {
-            caaBody = `
-                <div class="hint-text">${esc(t('contrib.step3.caa.public.hint'))}</div>
-                <div class="action-row">
-                    ${caaHref ? `<a class="btn primary sm" href="${esc(caaHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.open'))}</a>` : ''}
-                    ${pubImgHref ? `<a class="btn ghost sm" href="${esc(pubImgHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.view.public'))}</a>` : ''}
-                    ${cg.hasLocalBackup && cg.localDownloadUrl ? `<a class="btn plain sm" href="${esc(cg.localDownloadUrl)}">${esc(t('contrib.act.caa.download'))}</a>` : ''}
-                </div>
-            `;
-        } else if (cg.hasLocalBackup) {
-            const dims = (cg.width > 0 && cg.height > 0) ? ` (${cg.width}×${cg.height}, ${AppUI.formatBytes(cg.bytes || 0)})` : '';
-            caaBody = `
-                <div class="hint-text">${esc(t('contrib.step3.caa.local.hint'))}${esc(dims)}</div>
-                <div class="action-row">
-                    ${cg.localDownloadUrl ? `<a class="btn primary sm" href="${esc(cg.localDownloadUrl)}">${esc(t('contrib.act.caa.download'))}</a>` : ''}
-                    ${caaBaseHref ? `<a class="btn ghost sm" href="${esc(caaBaseHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.open'))}</a>` : ''}
-                </div>
-            `;
-        }
-
-        const caaCommentHtml = cg.suggestedComment ? `
-            <div>
-                <div class="hint-text" style="margin-bottom:4px;">${esc(t('contrib.step3.caa.comment.label'))}</div>
-                <div class="code-box">${esc(cg.suggestedComment)}</div>
-                <div class="action-row" style="margin-top:6px;">
-                    <button type="button" class="btn plain sm" id="btnCopyCaaComment">${esc(t('contrib.act.copy.comment'))}</button>
-                </div>
-            </div>
-        ` : '';
-
         const worksHtml = (wg.hasAnyCredits && worksTracks.length) ? worksTracks.map((tr, idx) => {
             const recHref = tr.recordingId ? ('https://musicbrainz.org/recording/' + encodeURIComponent(tr.recordingId)) : null;
             const roleRows = collectTrackRoleRows(tr);
@@ -776,6 +835,78 @@
             `;
         }).filter(Boolean).join('') : `<div class="hint-text">${esc(t('contrib.step3.works.empty'))}</div>`;
 
+        return `
+            <div class="sub-panel">
+                <div class="step-head">
+                    <h3>${esc(t('contrib.step3.works.title'))}</h3>
+                    <div class="action-row">
+                        ${relEditHref && wg.hasAnyCredits ? `<button type="button" class="btn primary sm" id="btnOpenWorksPrefill">${esc(t('contrib.act.works.prefill'))}</button>` : ''}
+                        ${relEditHref && wg.hasAnyCredits ? `<button type="button" class="btn ghost sm" id="btnCopyWorksPayload">${esc(t('contrib.act.works.copy.payload'))}</button>` : ''}
+                        ${relEditHref ? `<a class="btn plain sm" href="${esc(relEditHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.works.open'))}</a>` : ''}
+                        <a class="btn plain sm" href="mb-works-helper.user.js" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.works.install.script'))}</a>
+                    </div>
+                </div>
+                <div class="hint-text">${esc(t(hintKey || 'contrib.step3.works.hint'))}</div>
+                ${relEditHref && wg.hasAnyCredits ? `
+                    <details class="draft-details" id="worksManualPayloadBox">
+                        <summary>${esc(t('contrib.works.payload.manual.toggle'))}</summary>
+                        <div class="draft-inner">
+                            <div class="hint-text">${esc(t('contrib.works.payload.manual.hint'))}</div>
+                            <textarea id="worksManualPayloadText" readonly rows="4" style="width:100%;font-family:var(--mono);font-size:11.5px;padding:8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);box-sizing:border-box;">${esc(JSON.stringify(buildWorksHelperPayload(detail)))}</textarea>
+                            <div class="action-row">
+                                <a class="btn primary sm" href="${esc(relEditHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.works.open'))}</a>
+                            </div>
+                        </div>
+                    </details>
+                ` : ''}
+                ${worksHtml}
+            </div>
+        `;
+    }
+
+    function renderStep3(detail) {
+        const item = detail.item;
+        const linked = !!item.linkedReleaseId;
+        const cg = detail.coverGuide || {};
+        const caaSeededHref = safeExternalUrl(cg.addCoverArtSeededUrl);
+        const caaBaseHref = safeExternalUrl(cg.addCoverArtBaseUrl);
+        const caaHref = caaSeededHref || caaBaseHref;
+        const pubImgHref = safeExternalUrl(cg.publicHighResUrl);
+
+        let caaBody = `
+            <div class="hint-text">${esc(t('contrib.step3.caa.none'))}</div>
+            ${caaBaseHref ? `<div class="action-row"><a class="btn ghost sm" href="${esc(caaBaseHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.open'))}</a></div>` : ''}
+        `;
+        if (cg.publicHighResUrl) {
+            caaBody = `
+                <div class="hint-text">${esc(t('contrib.step3.caa.public.hint'))}</div>
+                <div class="action-row">
+                    ${caaHref ? `<a class="btn primary sm" href="${esc(caaHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.open'))}</a>` : ''}
+                    ${pubImgHref ? `<a class="btn ghost sm" href="${esc(pubImgHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.view.public'))}</a>` : ''}
+                    ${cg.hasLocalBackup && cg.localDownloadUrl ? `<a class="btn plain sm" href="${esc(cg.localDownloadUrl)}">${esc(t('contrib.act.caa.download'))}</a>` : ''}
+                </div>
+            `;
+        } else if (cg.hasLocalBackup) {
+            const dims = (cg.width > 0 && cg.height > 0) ? ` (${cg.width}×${cg.height}, ${AppUI.formatBytes(cg.bytes || 0)})` : '';
+            caaBody = `
+                <div class="hint-text">${esc(t('contrib.step3.caa.local.hint'))}${esc(dims)}</div>
+                <div class="action-row">
+                    ${cg.localDownloadUrl ? `<a class="btn primary sm" href="${esc(cg.localDownloadUrl)}">${esc(t('contrib.act.caa.download'))}</a>` : ''}
+                    ${caaBaseHref ? `<a class="btn ghost sm" href="${esc(caaBaseHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.caa.open'))}</a>` : ''}
+                </div>
+            `;
+        }
+
+        const caaCommentHtml = cg.suggestedComment ? `
+            <div>
+                <div class="hint-text" style="margin-bottom:4px;">${esc(t('contrib.step3.caa.comment.label'))}</div>
+                <div class="code-box">${esc(cg.suggestedComment)}</div>
+                <div class="action-row" style="margin-top:6px;">
+                    <button type="button" class="btn plain sm" id="btnCopyCaaComment">${esc(t('contrib.act.copy.comment'))}</button>
+                </div>
+            </div>
+        ` : '';
+
         const totalBackfilled = Array.isArray(item.backfilledTracks) ? item.backfilledTracks.length : 0;
         const submittedIds = Array.isArray(item.acoustIdSubmittedRecordingIds) ? item.acoustIdSubmittedRecordingIds : [];
         const allAcoustSubmitted = totalBackfilled > 0 && item.acoustIdMappingVersion === item.linkedAt && submittedIds.length >= totalBackfilled;
@@ -816,34 +947,352 @@
                         </div>
                     </div>
 
-                    <div class="sub-panel">
-                        <div class="step-head">
-                            <h3>${esc(t('contrib.step3.works.title'))}</h3>
-                            <div class="action-row">
-                                ${relEditHref && wg.hasAnyCredits ? `<button type="button" class="btn primary sm" id="btnOpenWorksPrefill">${esc(t('contrib.act.works.prefill'))}</button>` : ''}
-                                ${relEditHref && wg.hasAnyCredits ? `<button type="button" class="btn ghost sm" id="btnCopyWorksPayload">${esc(t('contrib.act.works.copy.payload'))}</button>` : ''}
-                                ${relEditHref ? `<a class="btn plain sm" href="${esc(relEditHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.works.open'))}</a>` : ''}
-                                <a class="btn plain sm" href="mb-works-helper.user.js" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.works.install.script'))}</a>
-                            </div>
-                        </div>
-                        <div class="hint-text">${esc(t('contrib.step3.works.hint'))}</div>
-                        ${relEditHref && wg.hasAnyCredits ? `
-                            <details class="draft-details" id="worksManualPayloadBox">
-                                <summary>${esc(t('contrib.works.payload.manual.toggle'))}</summary>
-                                <div class="draft-inner">
-                                    <div class="hint-text">${esc(t('contrib.works.payload.manual.hint'))}</div>
-                                    <textarea id="worksManualPayloadText" readonly rows="4" style="width:100%;font-family:var(--mono);font-size:11.5px;padding:8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);box-sizing:border-box;">${esc(JSON.stringify(buildWorksHelperPayload(detail)))}</textarea>
-                                    <div class="action-row">
-                                        <a class="btn primary sm" href="${esc(relEditHref)}" target="_blank" rel="noopener noreferrer">${esc(t('contrib.act.works.open'))}</a>
-                                    </div>
-                                </div>
-                            </details>
-                        ` : ''}
-                        ${worksHtml}
-                    </div>
+                    ${renderWorksPanel(detail, 'contrib.step3.works.hint')}
                 `}
             </div>
         `;
+    }
+
+    function creditSourcePillClass(src) {
+        switch (String(src || '').toUpperCase()) {
+            case 'MUSICBRAINZ': return 'info';
+            case 'ONLINE_VERIFIED': return 'ok';
+            case 'ONLINE_PROBABLE': return 'warn';
+            case 'LOCAL': return 'primary';
+            case 'MANUAL': return 'primary';
+            case 'CONFLICT': return 'danger';
+            default: return '';
+        }
+    }
+
+    function renderCreditsRoleEditor(tr, trackIdx, roleKey) {
+        const cfg = {
+            composers: {
+                roleLabel: t('contrib.step3.works.role.composer'),
+                mbExisting: tr.mbExistingComposers || [],
+                localHint: tr.localHintComposers || [],
+                current: tr.composers || [],
+                source: tr.composerSource || 'NONE',
+                cleared: !!tr.clearComposer,
+                onlineField: tr.onlineCreditDetail ? tr.onlineCreditDetail.composers : null
+            },
+            lyricists: {
+                roleLabel: t('contrib.step3.works.role.lyricist'),
+                mbExisting: tr.mbExistingLyricists || [],
+                localHint: tr.localHintLyricists || [],
+                current: tr.lyricists || [],
+                source: tr.lyricistSource || 'NONE',
+                cleared: !!tr.clearLyricist,
+                onlineField: tr.onlineCreditDetail ? tr.onlineCreditDetail.lyricists : null
+            },
+            arrangers: {
+                roleLabel: t('contrib.step3.works.role.arranger'),
+                mbExisting: tr.mbExistingArrangers || [],
+                localHint: tr.localHintArrangers || [],
+                current: tr.arrangers || [],
+                source: tr.arrangerSource || 'NONE',
+                cleared: !!tr.clearArranger,
+                onlineField: tr.onlineCreditDetail ? tr.onlineCreditDetail.arrangers : null
+            }
+        }[roleKey];
+
+        const srcLabel = t('contrib.credits.source.' + (cfg.source || 'NONE'), cfg.source || 'NONE');
+        const mbExistingHtml = cfg.mbExisting.length ? `
+            <div class="ce-meta-line">
+                <span class="pill info">${esc(t('contrib.credits.mb.existing'))}</span>
+                <strong>${esc(cfg.mbExisting.join(', '))}</strong>
+            </div>` : '';
+
+        const localHintHtml = cfg.localHint.length ? `
+            <div class="ce-meta-line">
+                <span class="pill">${esc(t('contrib.credits.local.hint'))}</span>
+                <span>${esc(cfg.localHint.join(', '))}</span>
+                <button type="button" class="btn plain xs" style="height:22px;padding:0 7px;font-size:11px;"
+                    data-ce-adopt-local="1" data-ti="${trackIdx}" data-role="${roleKey}">${esc(t('contrib.credits.act.adopt_local'))}</button>
+            </div>` : '';
+
+        let onlineHtml = '';
+        const of = cfg.onlineField;
+        if (of) {
+            if (of.status === 'CONFLICT' && Array.isArray(of.candidates) && of.candidates.length) {
+                onlineHtml = `
+                    <div class="ce-conflict-box">
+                        <strong style="color:#9a5b00;">${esc(t('contrib.credits.conflict.title'))}</strong>
+                        ${of.candidates.map((cand, ci) => {
+                            const names = Array.isArray(cand.names) ? cand.names.join(', ') : '';
+                            const urls = (Array.isArray(cand.urls) ? cand.urls : []).map(safeExternalUrl).filter(Boolean);
+                            const quotes = (Array.isArray(cand.quotes) ? cand.quotes : []).filter(Boolean);
+                            return `
+                                <div class="ce-conflict-opt">
+                                    <div style="min-width:0;flex:1;">
+                                        <div><strong>${esc(names)}</strong></div>
+                                        ${quotes.slice(0, 1).map(q => `<div style="font-size:11px;color:var(--text-soft);">“${esc(q)}”</div>`).join('')}
+                                        ${urls.slice(0, 2).map(u => `<div style="font-size:11px;word-break:break-all;"><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></div>`).join('')}
+                                    </div>
+                                    <button type="button" class="btn ghost sm" style="height:24px;padding:0 8px;font-size:11.5px;"
+                                        data-ce-adopt-cand="1" data-ti="${trackIdx}" data-role="${roleKey}" data-ci="${ci}">${esc(t('contrib.credits.act.adopt_candidate'))}</button>
+                                </div>`;
+                        }).join('')}
+                    </div>`;
+            } else if (Array.isArray(of.evidence) && of.evidence.length) {
+                const evItems = of.evidence.slice(0, 2);
+                const statusBadge = of.status === 'VERIFIED'
+                    ? `<span class="pill ok">${esc(t('contrib.step3.works.badge.verified'))}</span>`
+                    : (of.status === 'PROBABLE' ? `<span class="pill warn">${esc(t('contrib.step3.works.badge.probable'))}</span>` : '');
+                onlineHtml = `
+                    <div class="ce-evidence-box">
+                        <div class="ce-meta-line">${statusBadge}${Array.isArray(of.names) && of.names.length ? `<strong>${esc(of.names.join(', '))}</strong>` : ''}</div>
+                        ${evItems.map(ev => {
+                            const u = safeExternalUrl(ev.url);
+                            return `
+                                ${ev.quote ? `<div>“${esc(ev.quote)}”</div>` : ''}
+                                ${u ? `<div><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></div>` : ''}
+                            `;
+                        }).join('')}
+                    </div>`;
+            } else if (of.status === 'NOT_FOUND') {
+                onlineHtml = `<div class="ce-meta-line"><span class="pill">${esc(t('contrib.credits.source.NOT_FOUND'))}</span></div>`;
+            } else if (of.status === 'NOT_SEARCHED' && !cfg.mbExisting.length) {
+                onlineHtml = `<div class="ce-meta-line"><span class="pill">${esc(t('contrib.credits.source.NOT_SEARCHED'))}</span></div>`;
+            }
+        }
+
+        return `
+            <div class="ce-role-card" data-ce-role-card="${trackIdx}:${roleKey}">
+                <div class="ce-role-head">
+                    <span class="role-tag">${esc(cfg.roleLabel)}</span>
+                    <span class="pill ${creditSourcePillClass(cfg.source)}" data-ce-src-pill="${trackIdx}:${roleKey}">${esc(cfg.cleared ? t('contrib.credits.cleared.tag') : srcLabel)}</span>
+                </div>
+                ${mbExistingHtml}
+                ${localHintHtml}
+                <div class="ce-role-input-row">
+                    <input type="text" class="ce-role-input${cfg.cleared ? ' is-cleared' : ''}"
+                        data-ti="${trackIdx}" data-role="${roleKey}"
+                        data-ce-source="${esc(cfg.source || 'NONE')}"
+                        data-ce-cleared="${cfg.cleared ? '1' : '0'}"
+                        value="${esc(cfg.current.join(', '))}"
+                        placeholder="${esc(t('contrib.credits.input.placeholder'))}">
+                    <button type="button" class="btn plain sm" style="height:30px;padding:0 8px;font-size:11.5px;"
+                        data-ce-clear="1" data-ti="${trackIdx}" data-role="${roleKey}">${esc(t('contrib.credits.act.clear_role'))}</button>
+                </div>
+                ${onlineHtml}
+            </div>
+        `;
+    }
+
+    function collectCreatorMbidEntries(draft) {
+        const mbids = draft.entityMbids || {};
+        const resolutions = draft.entityMbidResolutions || {};
+        const entries = new Map();
+
+        const ensure = (rawName, explicitKey) => {
+            const key = explicitKey || normalizePersonKeyClient(rawName);
+            if (!key) return;
+            if (!entries.has(key)) {
+                entries.set(key, {
+                    key,
+                    displayName: rawName || key,
+                    ref: mbids[key] || null,
+                    res: resolutions[key] || null
+                });
+            }
+        };
+
+        for (const [k, r] of Object.entries(resolutions)) {
+            ensure((r && r.displayName) || k, k);
+        }
+        for (const [k, ref] of Object.entries(mbids)) {
+            ensure((ref && (ref.displayName || ref.canonicalName)) || k, k);
+        }
+        const tracks = Array.isArray(draft.tracks) ? draft.tracks : [];
+        for (const tr of tracks) {
+            if (!tr) continue;
+            for (const list of [tr.composers, tr.lyricists, tr.arrangers, tr.localHintComposers, tr.localHintLyricists, tr.localHintArrangers]) {
+                if (!Array.isArray(list)) continue;
+                for (const n of list) ensure(n);
+            }
+            const cd = tr.onlineCreditDetail;
+            if (cd) {
+                for (const f of [cd.composers, cd.lyricists, cd.arrangers]) {
+                    if (!f) continue;
+                    if (Array.isArray(f.names)) f.names.forEach(n => ensure(n));
+                    if (Array.isArray(f.candidates)) {
+                        f.candidates.forEach(c => {
+                            if (c && Array.isArray(c.names)) c.names.forEach(n => ensure(n));
+                        });
+                    }
+                }
+            }
+        }
+        return [...entries.values()];
+    }
+
+    function renderCreditsEnrichmentDetail(detail) {
+        const item = detail.item;
+        const d = item.draft || {};
+        const tracks = Array.isArray(d.tracks) ? d.tracks : [];
+        const isTerminal = item.status === 'COMPLETED' || item.status === 'DISMISSED';
+        const relHref = item.linkedReleaseId ? ('https://musicbrainz.org/release/' + encodeURIComponent(item.linkedReleaseId)) : null;
+        const rgHref = item.linkedReleaseGroupId ? ('https://musicbrainz.org/release-group/' + encodeURIComponent(item.linkedReleaseGroupId)) : null;
+
+        const metaParts = [
+            d.albumArtist,
+            d.releaseDate,
+            d.country,
+            tf('contrib.meta.tracks', tracks.length),
+            tf('contrib.meta.files', (item.archivedFilePaths || []).length)
+        ].filter(Boolean);
+
+        const remaining = Number(item.remainingMissingTrackCount || 0);
+        const bannerHtml = remaining === 0 && item.remoteCreditsCheckedAt > 0
+            ? `<div class="banner-box ok"><strong>${esc(t('contrib.credits.banner.title'))}</strong><div>${esc(t('contrib.credits.banner.complete'))}</div></div>`
+            : `<div class="banner-box warn"><strong>${esc(t('contrib.credits.banner.title'))}</strong><div>${esc(tf('contrib.credits.banner.remaining', remaining))}</div></div>`;
+
+        const trackCardsHtml = tracks.map((tr, idx) => {
+            const recHref = tr.existingRecordingId ? ('https://musicbrainz.org/recording/' + encodeURIComponent(tr.existingRecordingId)) : null;
+            const rawMiss = tr.mbMissingRoles == null ? '' : String(tr.mbMissingRoles).trim().toUpperCase();
+            const missText = formatMissingRolesText(tr.mbMissingRoles);
+            const missPill = !rawMiss
+                ? `<span class="pill">${esc(t('contrib.credits.unchecked.badge'))}</span>`
+                : (missText
+                    ? `<span class="pill warn">${esc(tf('records.mb.missing.file.badge', missText))}</span>`
+                    : `<span class="pill ok">${esc(t('records.mb.complete.badge'))}</span>`);
+            const fileName = tr.localFilePath ? String(tr.localFilePath).split(/[\\/]/).pop() : '';
+            return `
+                <div class="ce-track" data-ce-track-idx="${idx}">
+                    <div class="ce-track-head">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <span class="mono">${esc((tr.discNo || 1) + '-' + (tr.trackNo || 0))}</span>
+                            <strong>${esc(tr.title || '')}</strong>
+                            ${missPill}
+                            ${recHref ? `<a class="mono" href="${esc(recHref)}" target="_blank" rel="noopener noreferrer">Recording</a>` : ''}
+                        </div>
+                        ${fileName ? `<span class="mono" style="color:var(--text-mute);font-size:11.5px;" title="${esc(tr.localFilePath)}">${esc(fileName)}</span>` : ''}
+                    </div>
+                    <div class="ce-role-grid">
+                        ${renderCreditsRoleEditor(tr, idx, 'composers')}
+                        ${renderCreditsRoleEditor(tr, idx, 'lyricists')}
+                        ${renderCreditsRoleEditor(tr, idx, 'arrangers')}
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        const creatorEntries = collectCreatorMbidEntries(d);
+        const mbidRowsHtml = creatorEntries.length ? creatorEntries.map(entry => {
+            const boundMbid = (entry.ref && entry.ref.mbid) || (entry.res && entry.res.selectedMbid) || '';
+            const status = entry.res && entry.res.status ? entry.res.status : (boundMbid ? 'RESOLVED' : 'NOT_FOUND');
+            const stCls = status === 'RESOLVED' ? 'ok' : (status === 'AMBIGUOUS' ? 'warn' : '');
+            const stLabel = t('contrib.credits.mbid.status.' + status, status);
+            const artHref = boundMbid ? ('https://musicbrainz.org/artist/' + encodeURIComponent(boundMbid)) : null;
+            const cands = entry.res && Array.isArray(entry.res.candidates) ? entry.res.candidates : [];
+            const canon = (entry.ref && entry.ref.canonicalName) || (entry.res && entry.res.selectedName) || '';
+            const disambig = (entry.ref && entry.ref.disambiguation) || (entry.res && entry.res.selectedDisambiguation) || '';
+            return `
+                <div class="ce-mbid-row" data-ce-mbid-key="${esc(entry.key)}">
+                    <div class="ce-mbid-top">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <strong>${esc(entry.displayName)}</strong>
+                            <span class="pill ${stCls}">${esc(stLabel)}</span>
+                            ${artHref ? `<a class="mono" href="${esc(artHref)}" target="_blank" rel="noopener noreferrer">${esc(canon || boundMbid)}${disambig ? ' (' + esc(disambig) + ')' : ''}</a>` : ''}
+                        </div>
+                        ${boundMbid ? `<button type="button" class="btn plain sm" style="height:26px;padding:0 8px;font-size:11.5px;" data-ce-unbind="${esc(entry.key)}">${esc(t('contrib.credits.act.unbind_mbid'))}</button>` : ''}
+                    </div>
+                    ${cands.length ? `
+                        <div class="ce-mbid-cands">
+                            ${cands.slice(0, 6).map(c => `
+                                <button type="button" class="ce-cand-btn${boundMbid && c.mbid && boundMbid.toLowerCase() === c.mbid.toLowerCase() ? ' selected' : ''}"
+                                    data-ce-pick-cand="${esc(entry.key)}" data-mbid="${esc(c.mbid || '')}">
+                                    <span>${esc(c.name || c.mbid)}</span>
+                                    ${c.disambiguation ? `<span style="color:var(--text-mute);font-size:11px;">(${esc(c.disambiguation)})</span>` : ''}
+                                    ${c.country ? `<span class="pill">${esc(c.country)}</span>` : ''}
+                                </button>
+                            `).join('')}
+                        </div>` : ''}
+                    <div class="inline-form">
+                        <input type="text" data-ce-mbid-input="${esc(entry.key)}" value="${esc(boundMbid)}" placeholder="${esc(t('contrib.credits.mbid.placeholder'))}">
+                    </div>
+                </div>
+            `;
+        }).join('') : `<div class="hint-text">${esc(t('contrib.credits.mbid.empty'))}</div>`;
+
+        const localWrittenHtml = item.localCreditsWrittenAt > 0
+            ? `<div class="banner-box ok">${esc(tf('contrib.credits.step2.written', item.localCreditsWrittenCount || 0, new Date(item.localCreditsWrittenAt).toLocaleString(AppUI.locale())))}</div>`
+            : `<div class="hint-text">${esc(t('contrib.credits.step2.not_written'))}</div>`;
+
+        const pane = document.getElementById('detailPane');
+        pane.innerHTML = `
+            <div class="detail-body">
+                <div>
+                    <button type="button" class="btn plain sm back-btn" id="btnBackQueue">${esc(t('contrib.act.back'))}</button>
+                    <div class="album-head">
+                        <div>
+                            <h2 class="album-title">${esc(d.title || item.linkedReleaseTitle || item.id)}</h2>
+                            <div class="album-meta">
+                                <span class="pill warn">${esc(t('contrib.kind.CREDITS_ENRICHMENT'))}</span>
+                                <span class="pill ${statusPillClass(item.status)}">${esc(t('contrib.status.' + (item.status || 'LINKED'), item.status || ''))}</span>
+                                <span>${esc(metaParts.join(' · '))}</span>
+                            </div>
+                            <div class="album-meta" style="margin-top:6px;">
+                                ${relHref ? `<span>Release: <a class="mono" href="${esc(relHref)}" target="_blank" rel="noopener noreferrer">${esc(item.linkedReleaseId)}</a></span>` : ''}
+                                ${rgHref ? `<span>· Release Group: <a class="mono" href="${esc(rgHref)}" target="_blank" rel="noopener noreferrer">${esc(item.linkedReleaseGroupId)}</a></span>` : ''}
+                            </div>
+                            ${item.archivedOutputDir ? `<div class="album-path">${esc(item.archivedOutputDir)}</div>` : ''}
+                        </div>
+                        <div class="head-actions">
+                            <button type="button" class="btn plain sm" id="btnReEnrichCredits">${esc(t('contrib.credits.act.re_enrich'))}</button>
+                            <button type="button" class="btn ghost sm" id="btnRecheckRemoteCredits">${esc(t('contrib.credits.act.recheck_remote'))}</button>
+                            ${!isTerminal ? `<button type="button" class="btn primary sm" id="btnComplete">${esc(t('contrib.act.complete'))}</button>` : ''}
+                            ${!isTerminal ? `<button type="button" class="btn plain sm" id="btnDismiss">${esc(t('contrib.act.dismiss'))}</button>` : ''}
+                        </div>
+                    </div>
+                </div>
+
+                ${bannerHtml}
+
+                <div class="step-card">
+                    <div class="step-head">
+                        <div class="step-title">${esc(t('contrib.credits.step1.title'))}</div>
+                        <button type="button" class="btn primary sm" id="btnSaveCreditsTop">${esc(t('contrib.credits.act.save'))}</button>
+                    </div>
+                    <div class="hint-text">${esc(t('contrib.credits.step1.desc'))}</div>
+                    <div class="ce-track-list">${trackCardsHtml}</div>
+
+                    <details class="draft-details" open>
+                        <summary>${esc(t('contrib.credits.mbid.section'))} (${creatorEntries.length})</summary>
+                        <div class="draft-inner">
+                            <div class="ce-mbid-list">${mbidRowsHtml}</div>
+                        </div>
+                    </details>
+
+                    <div class="action-row">
+                        <button type="button" class="btn primary" id="btnSaveCredits">${esc(t('contrib.credits.act.save'))}</button>
+                    </div>
+                </div>
+
+                <div class="step-card">
+                    <div class="step-head">
+                        <div class="step-title">${esc(t('contrib.credits.step2.title'))}</div>
+                    </div>
+                    <div class="hint-text">${esc(t('contrib.credits.step2.desc'))}</div>
+                    ${localWrittenHtml}
+                    <div class="action-row">
+                        <button type="button" class="btn primary" id="btnApplyLocalCredits">${esc(t('contrib.credits.act.apply_local'))}</button>
+                    </div>
+                </div>
+
+                <div class="step-card">
+                    <div class="step-head">
+                        <div class="step-title">${esc(t('contrib.credits.step3.title'))}</div>
+                        <button type="button" class="btn ghost sm" id="btnRecheckRemoteCreditsBottom">${esc(t('contrib.credits.act.recheck_remote'))}</button>
+                    </div>
+                    <div class="hint-text">${esc(t('contrib.credits.step3.desc'))}</div>
+                    ${renderWorksPanel(detail, 'contrib.step3.works.hint')}
+                </div>
+            </div>
+        `;
+        resetCreditsDirty(item.id);
+        bindDetailEvents();
     }
 
     function renderDetail() {
@@ -853,6 +1302,10 @@
             return;
         }
         const item = detail.item;
+        if (isCreditsEnrichment(item)) {
+            renderCreditsEnrichmentDetail(detail);
+            return;
+        }
         const d = item.draft || {};
         const seed = detail.seedPayload || {};
         const isTerminal = item.status === 'COMPLETED' || item.status === 'DISMISSED';
@@ -1224,6 +1677,297 @@
                 }
             }));
         }
+
+        if (isCreditsEnrichment(item)) {
+            bindCreditsEnrichmentEvents(itemId);
+        }
+    }
+
+    function splitCreditNamesInput(val) {
+        if (!val) return [];
+        return String(val).split(/[,;、；]/).map(s => s.trim()).filter(Boolean);
+    }
+
+    function setCreditsRoleEditorValue(itemId, ti, role, names, source, cleared, conflictIndex) {
+        const input = document.querySelector(`.ce-role-input[data-ti="${ti}"][data-role="${role}"]`);
+        if (!input) return;
+        const cleanNames = Array.isArray(names) ? names.filter(n => n != null && String(n).trim()).map(n => String(n).trim()) : [];
+        input.value = cleanNames.join(', ');
+        input.dataset.ceSource = source || 'MANUAL';
+        input.dataset.ceCleared = cleared ? '1' : '0';
+        input.classList.toggle('is-cleared', !!cleared);
+        const pill = document.querySelector(`[data-ce-src-pill="${ti}:${role}"]`);
+        if (pill) {
+            pill.className = 'pill ' + (cleared ? 'danger' : creditSourcePillClass(source));
+            pill.textContent = cleared
+                ? t('contrib.credits.cleared.tag')
+                : t('contrib.credits.source.' + (source || 'MANUAL'), source || 'MANUAL');
+        }
+        markCreditsDirty(itemId);
+        const roleKey = ti + ':' + role;
+        state.dirtyRoles.add(roleKey);
+        state.dirtyRoleNames[roleKey] = cleanNames;
+        if (typeof conflictIndex === 'number' && Number.isInteger(conflictIndex) && conflictIndex >= 0) {
+            state.dirtyConflictIndices[roleKey] = conflictIndex;
+        } else {
+            delete state.dirtyConflictIndices[roleKey];
+        }
+    }
+
+    function collectCreditsPatchPayload(itemId) {
+        const item = state.detail && state.detail.item;
+        const origTracks = (item && item.draft && Array.isArray(item.draft.tracks)) ? item.draft.tracks : [];
+        const tracks = [];
+        const sameCardDirty = state.dirtyCardId === itemId;
+        origTracks.forEach((tr, ti) => {
+            const readDirtyRole = (role) => {
+                const roleKey = ti + ':' + role;
+                if (!sameCardDirty || !state.dirtyRoles.has(roleKey)) return null;
+                const input = document.querySelector(`.ce-role-input[data-ti="${ti}"][data-role="${role}"]`);
+                if (!input) return null;
+                const structured = Object.prototype.hasOwnProperty.call(state.dirtyRoleNames, roleKey)
+                    ? state.dirtyRoleNames[roleKey]
+                    : splitCreditNamesInput(input.value);
+                const ci = Object.prototype.hasOwnProperty.call(state.dirtyConflictIndices, roleKey)
+                    ? state.dirtyConflictIndices[roleKey]
+                    : null;
+                return {
+                    names: structured,
+                    source: input.dataset.ceSource || 'MANUAL',
+                    cleared: input.dataset.ceCleared === '1',
+                    conflictIndex: ci
+                };
+            };
+            const c = readDirtyRole('composers');
+            const l = readDirtyRole('lyricists');
+            const a = readDirtyRole('arrangers');
+            if (!c && !l && !a) return;
+            const out = {
+                discNo: tr.discNo || 1,
+                trackNo: tr.trackNo || 1,
+                recordingId: tr.existingRecordingId || null
+            };
+            if (c) {
+                out.composers = c.names;
+                out.composerSource = c.source;
+                out.clearComposer = c.cleared;
+                if (c.conflictIndex !== null) out.composerConflictIndex = c.conflictIndex;
+            }
+            if (l) {
+                out.lyricists = l.names;
+                out.lyricistSource = l.source;
+                out.clearLyricist = l.cleared;
+                if (l.conflictIndex !== null) out.lyricistConflictIndex = l.conflictIndex;
+            }
+            if (a) {
+                out.arrangers = a.names;
+                out.arrangerSource = a.source;
+                out.clearArranger = a.cleared;
+                if (a.conflictIndex !== null) out.arrangerConflictIndex = a.conflictIndex;
+            }
+            tracks.push(out);
+        });
+        const payload = { id: itemId, tracks };
+        if (sameCardDirty && state.dirtyMbidOverrides && Object.keys(state.dirtyMbidOverrides).length > 0) {
+            payload.entityMbidOverrides = { ...state.dirtyMbidOverrides };
+        }
+        return payload;
+    }
+
+    async function saveCreditsEdits(itemId, showToast) {
+        const payload = collectCreditsPatchPayload(itemId);
+        const data = await api('/api/mb-contributions/update-credits', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        });
+        // 仅在仍停留于同一卡片时清理脏态，防止请求在途期间切卡并编辑另一卡片后误清脏态
+        if (state.selectedId === itemId) {
+            resetCreditsDirty(itemId);
+        }
+        applyMutationIfStillSelected(itemId, data);
+        if (showToast) {
+            toast(t('contrib.toast.credits.saved'));
+        }
+        return data;
+    }
+
+    function bindCreditsEnrichmentEvents(itemId) {
+        const item = state.detail && state.detail.item;
+        const tracks = (item && item.draft && Array.isArray(item.draft.tracks)) ? item.draft.tracks : [];
+
+        document.querySelectorAll('.ce-role-input').forEach(inp => {
+            inp.addEventListener('input', () => {
+                const ti = Number(inp.dataset.ti);
+                const role = inp.dataset.role;
+                const roleKey = ti + ':' + role;
+                inp.dataset.ceSource = 'MANUAL';
+                inp.dataset.ceCleared = '0';
+                inp.classList.remove('is-cleared');
+                const pill = document.querySelector(`[data-ce-src-pill="${ti}:${role}"]`);
+                if (pill) {
+                    pill.className = 'pill primary';
+                    pill.textContent = t('contrib.credits.source.MANUAL');
+                }
+                markCreditsDirty(itemId);
+                state.dirtyRoles.add(roleKey);
+                delete state.dirtyRoleNames[roleKey];
+                delete state.dirtyConflictIndices[roleKey];
+            });
+        });
+
+        document.querySelectorAll('[data-ce-adopt-local]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const ti = Number(btn.dataset.ti);
+                const role = btn.dataset.role;
+                const tr = tracks[ti];
+                if (!tr) return;
+                const hints = role === 'composers' ? tr.localHintComposers
+                    : (role === 'lyricists' ? tr.localHintLyricists : tr.localHintArrangers);
+                setCreditsRoleEditorValue(itemId, ti, role, hints || [], 'LOCAL', false, null);
+            });
+        });
+
+        document.querySelectorAll('[data-ce-adopt-cand]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const ti = Number(btn.dataset.ti);
+                const role = btn.dataset.role;
+                const ci = Number(btn.dataset.ci);
+                const tr = tracks[ti];
+                const field = tr && tr.onlineCreditDetail ? tr.onlineCreditDetail[role] : null;
+                const cand = field && Array.isArray(field.candidates) ? field.candidates[ci] : null;
+                if (!cand || !Array.isArray(cand.names)) return;
+                setCreditsRoleEditorValue(itemId, ti, role, cand.names, 'MANUAL', false, ci);
+            });
+        });
+
+        document.querySelectorAll('[data-ce-clear]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const ti = Number(btn.dataset.ti);
+                const role = btn.dataset.role;
+                setCreditsRoleEditorValue(itemId, ti, role, [], 'MANUAL', true, null);
+            });
+        });
+
+        document.querySelectorAll('[data-ce-pick-cand]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const key = btn.getAttribute('data-ce-pick-cand');
+                const mbid = btn.getAttribute('data-mbid') || '';
+                const row = btn.closest('.ce-mbid-row');
+                if (row) {
+                    row.querySelectorAll('.ce-cand-btn').forEach(b => b.classList.toggle('selected', b === btn));
+                    const inp = row.querySelector('input[data-ce-mbid-input]');
+                    if (inp) inp.value = mbid;
+                }
+                markCreditsDirty(itemId);
+                state.dirtyMbidOverrides[key] = mbid;
+            });
+        });
+
+        document.querySelectorAll('input[data-ce-mbid-input]').forEach(inp => {
+            inp.addEventListener('input', () => {
+                const key = inp.getAttribute('data-ce-mbid-input');
+                markCreditsDirty(itemId);
+                state.dirtyMbidOverrides[key] = inp.value.trim();
+            });
+        });
+
+        document.querySelectorAll('[data-ce-unbind]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const key = btn.getAttribute('data-ce-unbind');
+                const row = btn.closest('.ce-mbid-row');
+                if (row) {
+                    row.querySelectorAll('.ce-cand-btn').forEach(b => b.classList.remove('selected'));
+                    const inp = row.querySelector('input[data-ce-mbid-input]');
+                    if (inp) inp.value = '';
+                }
+                markCreditsDirty(itemId);
+                state.dirtyMbidOverrides[key] = '';
+            });
+        });
+
+        for (const saveId of ['btnSaveCredits', 'btnSaveCreditsTop']) {
+            const btn = document.getElementById(saveId);
+            if (!btn) continue;
+            btn.addEventListener('click', () => AppUI.withButtonLock('save-credits:' + itemId, btn, async () => {
+                const orig = btn.textContent;
+                btn.textContent = t('contrib.act.saving');
+                try {
+                    await saveCreditsEdits(itemId, true);
+                } catch (e) {
+                    toast(e.message, true);
+                } finally {
+                    btn.textContent = orig;
+                }
+            }));
+        }
+
+        const applyLocalBtn = document.getElementById('btnApplyLocalCredits');
+        if (applyLocalBtn) {
+            applyLocalBtn.addEventListener('click', () => AppUI.withButtonLock('apply-local:' + itemId, applyLocalBtn, async () => {
+                const orig = applyLocalBtn.textContent;
+                applyLocalBtn.textContent = t('contrib.credits.act.applying_local');
+                try {
+                    if (hasUnsavedCreditsFor(itemId)) {
+                        await saveCreditsEdits(itemId, false);
+                    }
+                    const data = await api('/api/mb-contributions/apply-local-credits', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    toast(tf('contrib.toast.credits.local.applied', data.updatedFiles || 0));
+                } catch (e) {
+                    toast(e.message, true);
+                } finally {
+                    applyLocalBtn.textContent = orig;
+                }
+            }));
+        }
+
+        const bindRecheckRemote = (btn) => {
+            if (!btn) return;
+            btn.addEventListener('click', () => AppUI.withButtonLock('recheck-remote:' + itemId, btn, async () => {
+                const orig = btn.textContent;
+                btn.textContent = t('contrib.credits.act.rechecking_remote');
+                try {
+                    const data = await api('/api/mb-contributions/recheck-remote-credits', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    if (data.allComplete) {
+                        toast(tf('contrib.toast.credits.recheck.complete', data.syncedRecordCount || 0));
+                    } else {
+                        toast(tf('contrib.toast.credits.recheck.done', data.remainingMissingTrackCount || 0, data.syncedRecordCount || 0));
+                    }
+                } catch (e) {
+                    toast(e.message, true);
+                } finally {
+                    btn.textContent = orig;
+                }
+            }));
+        };
+        bindRecheckRemote(document.getElementById('btnRecheckRemoteCredits'));
+        bindRecheckRemote(document.getElementById('btnRecheckRemoteCreditsBottom'));
+
+        const reEnrichBtn = document.getElementById('btnReEnrichCredits');
+        if (reEnrichBtn) {
+            reEnrichBtn.addEventListener('click', () => AppUI.withButtonLock('re-enrich:' + itemId, reEnrichBtn, async () => {
+                try {
+                    const res = await api('/api/search-queue/enqueue-mb-credits', {
+                        method: 'POST',
+                        body: JSON.stringify({ contributionId: itemId })
+                    });
+                    if (window.SearchQueue) {
+                        SearchQueue.refresh();
+                        SearchQueue.openDrawer(res.task && res.task.id ? res.task.id : null);
+                    }
+                    toast(res.alreadyActive ? t('records.mb.toast.already') : t('contrib.toast.credits.re_enqueued'));
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            }));
+        }
     }
 
     async function performLinkRelease(id, releaseUrlOrMbid, btn) {
@@ -1261,6 +2005,21 @@
                 return;
             }
             state.csrf = auth.csrfToken;
+            if (window.SearchQueue) {
+                SearchQueue.init({ getCsrf: () => state.csrf });
+            }
+            window.addEventListener('mat:search-queue', e => {
+                const newlyFinished = (e.detail && e.detail.newlyFinished) || [];
+                const finishedCredits = newlyFinished.filter(x => x && x.origin === 'MB_CREDITS_ENRICH');
+                if (finishedCredits.length) {
+                    const dirtyCurrent = hasUnsavedCreditsFor(state.selectedId);
+                    loadList(state.selectedId, false, dirtyCurrent);
+                    if (state.selectedId && !dirtyCurrent
+                            && finishedCredits.some(x => x.contributionId === state.selectedId)) {
+                        selectItem(state.selectedId, true);
+                    }
+                }
+            });
         } catch (e) {
             location.href = 'index.html';
             return;

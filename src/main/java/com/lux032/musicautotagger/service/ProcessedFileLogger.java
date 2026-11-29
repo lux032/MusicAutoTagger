@@ -35,6 +35,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import com.lux032.musicautotagger.config.MusicConfig;
 import com.lux032.musicautotagger.model.ProcessedRecord;
 import com.lux032.musicautotagger.util.FileSystemUtils;
+import com.lux032.musicautotagger.util.MbMissingCreditsEvaluator;
 
 /**
  * 已处理文件日志服务 - 支持 SQLite（默认）、MySQL 和 文件模式
@@ -55,11 +56,15 @@ public class ProcessedFileLogger {
     private volatile boolean releaseGroupIdColumnAvailable = false;
     private volatile boolean targetFilePathColumnAvailable = false;
     private volatile boolean folderPathColumnAvailable = false;
+    private volatile boolean mbReleaseIdColumnAvailable = false;
+    private volatile boolean mbMissingCreditsColumnAvailable = false;
 
     /** 外部（如 DashboardServlet / ProcessedRecordService）查询前先问一下这些列能不能用。 */
     public boolean isReleaseGroupIdColumnAvailable() { return releaseGroupIdColumnAvailable; }
     public boolean isTargetFilePathColumnAvailable() { return targetFilePathColumnAvailable; }
     public boolean isFolderPathColumnAvailable() { return folderPathColumnAvailable; }
+    public boolean isMbReleaseIdColumnAvailable() { return mbReleaseIdColumnAvailable; }
+    public boolean isMbMissingCreditsColumnAvailable() { return mbMissingCreditsColumnAvailable; }
 
     /**
      * 构造函数
@@ -78,6 +83,8 @@ public class ProcessedFileLogger {
             ensureReleaseGroupIdColumn();
             ensureTargetFilePathColumn();
             ensureFolderPathColumn();
+            ensureMbReleaseIdColumn();
+            ensureMbMissingCreditsColumn();
             if (isSqlite) {
                 importLegacyFileLogIfEmpty();
             }
@@ -169,6 +176,68 @@ public class ProcessedFileLogger {
         } catch (SQLException e) {
             folderPathColumnAvailable = false;
             log.warn("processed_files 缺少 folder_path 列且自动补列失败，文件夹视图将回退全量内存聚合: {}", e.getMessage());
+        }
+    }
+
+    private void ensureMbReleaseIdColumn() {
+        if (databaseService == null) return;
+        try (Connection conn = databaseService.getConnection()) {
+            if (columnExists(conn, "mb_release_id")) {
+                mbReleaseIdColumnAvailable = true;
+                return;
+            }
+            try (Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("ALTER TABLE processed_files "
+                    + "ADD COLUMN mb_release_id VARCHAR(100) NULL"
+                    + (isSqlite ? "" : " COMMENT 'MusicBrainz Release MBID'"));
+                mbReleaseIdColumnAvailable = true;
+                log.info("已为 processed_files 补充 mb_release_id 列");
+            } catch (SQLException alterErr) {
+                // 并发启动时可能被另一实例抢先补列：重新探测元数据而非误关列开关
+                if (columnExists(conn, "mb_release_id")) {
+                    mbReleaseIdColumnAvailable = true;
+                } else {
+                    mbReleaseIdColumnAvailable = false;
+                    log.warn("processed_files 缺少 mb_release_id 列且自动补列失败: {}", alterErr.getMessage());
+                }
+            }
+        } catch (SQLException e) {
+            mbReleaseIdColumnAvailable = false;
+            log.warn("processed_files 检查 mb_release_id 列失败: {}", e.getMessage());
+        }
+    }
+
+    private void ensureMbMissingCreditsColumn() {
+        if (databaseService == null) return;
+        try (Connection conn = databaseService.getConnection()) {
+            if (columnExists(conn, "mb_missing_credits")) {
+                mbMissingCreditsColumnAvailable = true;
+                return;
+            }
+            try (Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("ALTER TABLE processed_files "
+                    + "ADD COLUMN mb_missing_credits VARCHAR(16) NULL"
+                    + (isSqlite ? "" : " COMMENT 'MusicBrainz 远端幕后人员缺失标记'"));
+                mbMissingCreditsColumnAvailable = true;
+                log.info("已为 processed_files 补充 mb_missing_credits 列");
+            } catch (SQLException alterErr) {
+                if (columnExists(conn, "mb_missing_credits")) {
+                    mbMissingCreditsColumnAvailable = true;
+                } else {
+                    mbMissingCreditsColumnAvailable = false;
+                    log.warn("processed_files 缺少 mb_missing_credits 列且自动补列失败: {}", alterErr.getMessage());
+                }
+            }
+        } catch (SQLException e) {
+            mbMissingCreditsColumnAvailable = false;
+            log.warn("processed_files 检查 mb_missing_credits 列失败: {}", e.getMessage());
+        }
+    }
+
+    private static boolean columnExists(Connection conn, String columnName) throws SQLException {
+        try (ResultSet rs = conn.getMetaData().getColumns(
+                conn.getCatalog(), null, "processed_files", columnName)) {
+            return rs.next();
         }
     }
 
@@ -334,10 +403,17 @@ public class ProcessedFileLogger {
             if (rows.isEmpty()) return;
 
             boolean withFolder = folderPathColumnAvailable;
-            String sql = "INSERT OR REPLACE INTO processed_files (file_hash, file_name, file_path, file_size, "
-                + "processed_time, recording_id, artist, title, album, release_group_id, target_file_path"
-                + (withFolder ? ", folder_path" : "") + ") "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?" + (withFolder ? ", ?" : "") + ")";
+            boolean withMbRelease = mbReleaseIdColumnAvailable;
+            boolean withMbMissing = mbMissingCreditsColumnAvailable;
+            List<String> importCols = new ArrayList<>(Arrays.asList(
+                "file_hash", "file_name", "file_path", "file_size",
+                "processed_time", "recording_id", "artist", "title", "album",
+                "release_group_id", "target_file_path"));
+            if (withFolder) importCols.add("folder_path");
+            if (withMbRelease) importCols.add("mb_release_id");
+            if (withMbMissing) importCols.add("mb_missing_credits");
+            String sql = "INSERT OR REPLACE INTO processed_files (" + String.join(", ", importCols) + ") "
+                + "VALUES (" + String.join(", ", java.util.Collections.nCopies(importCols.size(), "?")) + ")";
             boolean autoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
             int imported = 0;
@@ -363,8 +439,17 @@ public class ProcessedFileLogger {
                     pstmt.setString(9, emptyToNull(parts[4]));
                     pstmt.setString(10, parts.length >= 7 ? emptyToNull(parts[6]) : null);
                     pstmt.setString(11, parts.length >= 8 ? emptyToNull(parts[7]) : null);
+                    int idx = 12;
                     if (withFolder) {
-                        pstmt.setString(12, computeFolderPath(parts[0], config));
+                        pstmt.setString(idx++, computeFolderPath(parts[0], config));
+                    }
+                    if (withMbRelease) {
+                        pstmt.setString(idx++, parts.length >= 9
+                            ? MusicBrainzArtistCache.normalizeValidMbid(emptyToNull(parts[8])) : null);
+                    }
+                    if (withMbMissing) {
+                        pstmt.setString(idx, parts.length >= 10
+                            ? MbMissingCreditsEvaluator.normalizeEncoded(emptyToNull(parts[9])) : null);
                     }
                     pstmt.addBatch();
                     imported++;
@@ -495,7 +580,20 @@ public class ProcessedFileLogger {
      */
     public void markFileAsProcessed(File file, String recordingId, String artist, String title,
                                     String album, String releaseGroupId, String targetFilePath) {
-        writeProcessedRecord(file, recordingId, artist, title, album, releaseGroupId, targetFilePath, null, false);
+        writeProcessedRecord(file, recordingId, artist, title, album, releaseGroupId, targetFilePath,
+            null, null, null, false);
+    }
+
+    /** 记录源文件处理历史、归档目标路径以及 MusicBrainz Release ID 与远端幕后人员缺失标记。 */
+    public void markFileAsProcessed(File file, String recordingId, String artist, String title,
+                                    String album, String releaseGroupId, String targetFilePath,
+                                    String mbReleaseId, String mbMissingCredits) {
+        if (mbReleaseId == null && mbMissingCredits == null) {
+            markFileAsProcessed(file, recordingId, artist, title, album, releaseGroupId, targetFilePath);
+            return;
+        }
+        writeProcessedRecord(file, recordingId, artist, title, album, releaseGroupId, targetFilePath,
+            mbReleaseId, mbMissingCredits, null, false);
     }
 
     /**
@@ -505,7 +603,8 @@ public class ProcessedFileLogger {
     public void markFileAsProcessed(File file, String recordingId, String artist, String title,
                                     String album, String releaseGroupId, String targetFilePath,
                                     LocalDateTime processedTime) {
-        writeProcessedRecord(file, recordingId, artist, title, album, releaseGroupId, targetFilePath, processedTime, false);
+        writeProcessedRecord(file, recordingId, artist, title, album, releaseGroupId, targetFilePath,
+            null, null, processedTime, false);
     }
 
     /** 解析 {@link ProcessedRecord#processedTime}（格式 yyyy-MM-dd HH:mm:ss），非法或为空时返回 null。 */
@@ -527,7 +626,8 @@ public class ProcessedFileLogger {
 
     /** Consumer failure records with optional preserved archive target path. */
     public void markFailureAsProcessed(File file, String reason, String targetFilePath) {
-        writeProcessedRecord(file, "FAILED", reason, file.getName(), "Unknown Album", null, targetFilePath, null, true);
+        writeProcessedRecord(file, "FAILED", reason, file.getName(), "Unknown Album", null, targetFilePath,
+            null, null, null, true);
     }
 
     /**
@@ -542,7 +642,23 @@ public class ProcessedFileLogger {
                                   String targetFilePath,
                                   LocalDateTime processedTime,
                                   Collection<String> deletePathsUnconditional,
-                                  Collection<String> deletePathsIfFailed) { }
+                                  Collection<String> deletePathsIfFailed,
+                                  String mbReleaseId,
+                                  String mbMissingCredits) {
+        public RecordMigration(File upsertFile,
+                               String recordingId,
+                               String artist,
+                               String title,
+                               String album,
+                               String releaseGroupId,
+                               String targetFilePath,
+                               LocalDateTime processedTime,
+                               Collection<String> deletePathsUnconditional,
+                               Collection<String> deletePathsIfFailed) {
+            this(upsertFile, recordingId, artist, title, album, releaseGroupId, targetFilePath,
+                processedTime, deletePathsUnconditional, deletePathsIfFailed, null, null);
+        }
+    }
 
     /**
      * 在单事务（SQLite/MySQL）或单次写锁原子重写（文件模式）中提交一批处理记录迁移。
@@ -562,6 +678,7 @@ public class ProcessedFileLogger {
                         if (m.upsertFile() != null) {
                             executeDbUpsert(conn, m.upsertFile(), m.recordingId(), m.artist(), m.title(),
                                 m.album(), m.releaseGroupId(), m.targetFilePath(),
+                                m.mbReleaseId(), m.mbMissingCredits(),
                                 m.processedTime() != null ? m.processedTime() : LocalDateTime.now());
                         }
                         if (m.deletePathsUnconditional() != null && !m.deletePathsUnconditional().isEmpty()) {
@@ -636,11 +753,14 @@ public class ProcessedFileLogger {
                     if (absTarget.isEmpty() && existing != null && existing.length >= 8) {
                         absTarget = existing[7];
                     }
+                    String relId = nullToEmpty(MusicBrainzArtistCache.normalizeValidMbid(m.mbReleaseId()));
+                    String missingCredits = nullToEmpty(MbMissingCreditsEvaluator.normalizeEncoded(m.mbMissingCredits()));
                     LocalDateTime ts = m.processedTime() != null ? m.processedTime() : LocalDateTime.now();
                     String[] row = new String[] {
                         fp, nullToEmpty(m.recordingId()), nullToEmpty(m.artist()),
                         nullToEmpty(m.title()), nullToEmpty(m.album()),
-                        ts.format(dateFormatter), nullToEmpty(m.releaseGroupId()), absTarget
+                        ts.format(dateFormatter), nullToEmpty(m.releaseGroupId()), absTarget,
+                        relId, missingCredits
                     };
                     byPath.remove(fp);
                     byPath.put(fp, row);
@@ -684,16 +804,21 @@ public class ProcessedFileLogger {
 
     private void executeDbUpsert(Connection conn, File file, String recordingId, String artist, String title,
                                  String album, String releaseGroupId, String targetFilePath,
+                                 String mbReleaseId, String mbMissingCredits,
                                  LocalDateTime effectiveTime) throws IOException, SQLException {
         String filePath = file.getAbsolutePath();
         String absoluteTargetPath = targetFilePath == null || targetFilePath.isBlank()
             ? null : new File(targetFilePath).getAbsolutePath();
+        String normalizedReleaseId = MusicBrainzArtistCache.normalizeValidMbid(mbReleaseId);
+        String normalizedMissing = MbMissingCreditsEvaluator.normalizeEncoded(mbMissingCredits);
         boolean sourceReadable = file.isFile();
         String fileHash = sourceReadable ? calculateFileHash(file) : "";
         long fileSize = sourceReadable ? file.length() : 0L;
         boolean withRgid = releaseGroupIdColumnAvailable;
         boolean withTarget = targetFilePathColumnAvailable;
         boolean withFolder = folderPathColumnAvailable;
+        boolean withMbRelease = mbReleaseIdColumnAvailable;
+        boolean withMbMissing = mbMissingCreditsColumnAvailable;
         String folderPath = withFolder ? computeFolderPath(filePath, config) : null;
         List<String> columns = new ArrayList<>(Arrays.asList(
             "file_hash", "file_name", "file_path", "file_size", "processed_time",
@@ -701,6 +826,8 @@ public class ProcessedFileLogger {
         if (withRgid) columns.add("release_group_id");
         if (withTarget) columns.add("target_file_path");
         if (withFolder) columns.add("folder_path");
+        if (withMbRelease) columns.add("mb_release_id");
+        if (withMbMissing) columns.add("mb_missing_credits");
         String values = String.join(", ", java.util.Collections.nCopies(columns.size(), "?"));
         // MySQL: VALUES(col)；SQLite: excluded.col
         java.util.function.UnaryOperator<String> newVal = isSqlite
@@ -719,6 +846,8 @@ public class ProcessedFileLogger {
         if (withTarget) update.append(", target_file_path = COALESCE(")
             .append(newVal.apply("target_file_path")).append(", target_file_path)");
         if (withFolder) update.append(", folder_path = ").append(newVal.apply("folder_path"));
+        if (withMbRelease) update.append(", mb_release_id = ").append(newVal.apply("mb_release_id"));
+        if (withMbMissing) update.append(", mb_missing_credits = ").append(newVal.apply("mb_missing_credits"));
         if (isSqlite) update.append(", updated_at = CURRENT_TIMESTAMP");
         String sql = "INSERT INTO processed_files (" + String.join(", ", columns) + ") VALUES ("
             + values + ")"
@@ -738,23 +867,28 @@ public class ProcessedFileLogger {
             int index = 10;
             if (withRgid) pstmt.setString(index++, releaseGroupId);
             if (withTarget) pstmt.setString(index++, absoluteTargetPath);
-            if (withFolder) pstmt.setString(index, folderPath);
+            if (withFolder) pstmt.setString(index++, folderPath);
+            if (withMbRelease) pstmt.setString(index++, normalizedReleaseId);
+            if (withMbMissing) pstmt.setString(index, normalizedMissing);
             pstmt.executeUpdate();
         }
     }
 
     private void writeProcessedRecord(File file, String recordingId, String artist, String title,
                                      String album, String releaseGroupId, String targetFilePath,
+                                     String mbReleaseId, String mbMissingCredits,
                                      LocalDateTime processedTime, boolean strict) {
         String filePath = file.getAbsolutePath();
         String absoluteTargetPath = targetFilePath == null || targetFilePath.isBlank()
             ? null : new File(targetFilePath).getAbsolutePath();
+        String normalizedReleaseId = MusicBrainzArtistCache.normalizeValidMbid(mbReleaseId);
+        String normalizedMissing = MbMissingCreditsEvaluator.normalizeEncoded(mbMissingCredits);
         LocalDateTime effectiveTime = processedTime != null ? processedTime : LocalDateTime.now();
 
         if (isDbMode) {
             try (Connection conn = databaseService.getConnection()) {
                 executeDbUpsert(conn, file, recordingId, artist, title, album,
-                    releaseGroupId, absoluteTargetPath, effectiveTime);
+                    releaseGroupId, absoluteTargetPath, normalizedReleaseId, normalizedMissing, effectiveTime);
             } catch (IOException | SQLException e) {
                 if (strict) throw new IllegalStateException("FAILED record persistence failed", e);
                 log.error(I18nUtil.getMessage("logger.db.record.failed"), e);
@@ -770,11 +904,12 @@ public class ProcessedFileLogger {
                         logPath, StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
                     String timeStr = effectiveTime.format(dateFormatter);
-                    // 格式: filePath|recordingId|artist|title|album|time|releaseGroupId|targetFilePath
-                    // 第 7、8 列均为后加字段，读取方按长度向后兼容。
+                    // 格式: filePath|recordingId|artist|title|album|time|releaseGroupId|targetFilePath|mbReleaseId|mbMissingCredits
+                    // 第 7..10 列均为后加字段，读取方按长度向后兼容。
                     String line = formatLogLine(filePath, nullToEmpty(recordingId), nullToEmpty(artist),
                         nullToEmpty(title), nullToEmpty(album), timeStr, nullToEmpty(releaseGroupId),
-                        nullToEmpty(absoluteTargetPath));
+                        nullToEmpty(absoluteTargetPath), nullToEmpty(normalizedReleaseId),
+                        nullToEmpty(normalizedMissing));
                     writer.write(line);
                     writer.newLine();
                 }
@@ -788,6 +923,167 @@ public class ProcessedFileLogger {
 
         log.info(I18nUtil.getMessage("logger.history.recorded"), artist, title,
             isDbMode ? databaseService.getDisplayName() : I18nUtil.getMessage("logger.file.mode"));
+    }
+
+    /**
+     * 按处理记录主键 {@code file_path} 批量同步最新 MusicBrainz 远端幕后人员缺失标记（可选一并补写 {@code mb_release_id}）。
+     * 仅更新当前处于 SUCCESS 状态且仍属于同一 Release/Recording 的记录，防止过期任务误改已重新识别为其他版本的记录。
+     */
+    public int updateMbMissingCreditsByPaths(Map<String, String> missingByFilePath, String mbReleaseId) {
+        try {
+            return updateMbMissingCreditsStrict(missingByFilePath, mbReleaseId, null);
+        } catch (IOException e) {
+            log.error("同步更新处理记录 mb_missing_credits 失败: {}", e.getMessage(), e);
+            return 0;
+        }
+    }
+
+    /**
+     * 严格版批量同步：按 {@code file_path} + SUCCESS 状态 + 期望 Release/Recording 血缘条件更新 {@code mb_missing_credits}，
+     * 持久化或列不可用时显式抛出 {@link IOException}，绝不静默返回 0 伪造成功。
+     */
+    public int updateMbMissingCreditsStrict(Map<String, String> missingByFilePath,
+                                            String expectedReleaseId,
+                                            Map<String, String> expectedRecordingIdByPath) throws IOException {
+        if (missingByFilePath == null || missingByFilePath.isEmpty()) {
+            return 0;
+        }
+        String normalizedReleaseId = MusicBrainzArtistCache.normalizeValidMbid(expectedReleaseId);
+        Map<String, String> normalizedMap = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : missingByFilePath.entrySet()) {
+            if (e.getKey() != null && !e.getKey().isBlank()) {
+                String encoded = MbMissingCreditsEvaluator.normalizeEncoded(e.getValue());
+                if (encoded != null) {
+                    normalizedMap.put(e.getKey(), encoded);
+                }
+            }
+        }
+        if (normalizedMap.isEmpty()) {
+            return 0;
+        }
+
+        if (isDbMode) {
+            if (!mbMissingCreditsColumnAvailable) {
+                throw new IOException("processed_files 缺少 mb_missing_credits 列，无法同步消标");
+            }
+            int updated = 0;
+            try (Connection conn = databaseService.getConnection()) {
+                boolean autoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                try {
+                    for (Map.Entry<String, String> e : normalizedMap.entrySet()) {
+                        String path = e.getKey();
+                        String expectedRec = expectedRecordingIdByPath == null ? null
+                            : MusicBrainzArtistCache.normalizeValidMbid(expectedRecordingIdByPath.get(path));
+                        StringBuilder sql = new StringBuilder("UPDATE processed_files SET mb_missing_credits = ?");
+                        List<String> params = new ArrayList<>();
+                        params.add(e.getValue());
+                        if (mbReleaseIdColumnAvailable && normalizedReleaseId != null) {
+                            sql.append(", mb_release_id = COALESCE(NULLIF(mb_release_id, ''), ?)");
+                            params.add(normalizedReleaseId);
+                        }
+                        if (isSqlite) {
+                            sql.append(", updated_at = CURRENT_TIMESTAMP");
+                        }
+                        sql.append(" WHERE file_path = ? AND recording_id NOT IN ('FAILED','WRITE_FAILED','EXCEPTION','REVIEW_REJECTED','CUE_SPLIT','ONLINE_SEARCH','LOCAL_TAGS')");
+                        params.add(path);
+                        if (mbReleaseIdColumnAvailable && normalizedReleaseId != null) {
+                            sql.append(" AND (mb_release_id IS NULL OR mb_release_id = '' OR LOWER(mb_release_id) = LOWER(?))");
+                            params.add(normalizedReleaseId);
+                        }
+                        if (expectedRec != null) {
+                            sql.append(" AND LOWER(recording_id) = LOWER(?)");
+                            params.add(expectedRec);
+                        }
+                        try (PreparedStatement pstmt = conn.prepareStatement(sql.toString())) {
+                            for (int i = 0; i < params.size(); i++) {
+                                pstmt.setString(i + 1, params.get(i));
+                            }
+                            updated += pstmt.executeUpdate();
+                        }
+                    }
+                    conn.commit();
+                    return updated;
+                } catch (SQLException e) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException rollbackErr) {
+                        e.addSuppressed(rollbackErr);
+                    }
+                    throw new IOException("同步更新处理记录 mb_missing_credits 失败，已回滚: " + e.getMessage(), e);
+                } finally {
+                    try {
+                        conn.setAutoCommit(autoCommit);
+                    } catch (SQLException ignored) {
+                    }
+                }
+            } catch (SQLException e) {
+                throw new IOException("获取数据库连接同步 mb_missing_credits 失败: " + e.getMessage(), e);
+            }
+        }
+
+        fileLock.writeLock().lock();
+        try {
+            Path logPath = Path.of(config.getProcessedFileLogPath()).toAbsolutePath().normalize();
+            if (!Files.isRegularFile(logPath)) {
+                return 0;
+            }
+            Path parent = logPath.getParent();
+            Path temp = Files.createTempFile(parent != null ? parent : Path.of("."), ".processed-mbcredits-", ".tmp");
+            int updated = 0;
+            try {
+                try (BufferedReader reader = Files.newBufferedReader(logPath, StandardCharsets.UTF_8);
+                     BufferedWriter writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        String[] parts = splitLogLine(line);
+                        if (parts.length >= 6 && normalizedMap.containsKey(parts[0])
+                                && matchesMbCreditsLineage(parts, normalizedReleaseId,
+                                    expectedRecordingIdByPath == null ? null : expectedRecordingIdByPath.get(parts[0]))) {
+                            String[] widened = Arrays.copyOf(parts, Math.max(parts.length, 10));
+                            for (int i = parts.length; i < widened.length; i++) {
+                                widened[i] = "";
+                            }
+                            if (normalizedReleaseId != null && widened[8].isBlank()) {
+                                widened[8] = normalizedReleaseId;
+                            }
+                            widened[9] = nullToEmpty(normalizedMap.get(parts[0]));
+                            writer.write(formatLogLine(widened));
+                            updated++;
+                        } else {
+                            writer.write(line);
+                        }
+                        writer.newLine();
+                    }
+                }
+                if (updated > 0) {
+                    moveReplaceAtomic(temp, logPath);
+                }
+                return updated;
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } finally {
+            fileLock.writeLock().unlock();
+        }
+    }
+
+    private static boolean matchesMbCreditsLineage(String[] parts, String expectedReleaseId, String rawExpectedRecId) {
+        if (parts == null || parts.length < 2) return false;
+        String recId = parts[1] == null ? "" : parts[1].trim();
+        if (ProcessedRecord.classify(recId) != ProcessedRecord.Status.SUCCESS) return false;
+        if ("ONLINE_SEARCH".equalsIgnoreCase(recId) || "LOCAL_TAGS".equalsIgnoreCase(recId)) return false;
+        String expectedRec = MusicBrainzArtistCache.normalizeValidMbid(rawExpectedRecId);
+        if (expectedRec != null && !expectedRec.equalsIgnoreCase(recId)) {
+            return false;
+        }
+        if (expectedReleaseId != null && parts.length >= 9 && parts[8] != null && !parts[8].isBlank()) {
+            String rowRel = MusicBrainzArtistCache.normalizeValidMbid(parts[8]);
+            if (rowRel != null && !expectedReleaseId.equalsIgnoreCase(rowRel)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // ==================== 封面回填支持 ====================
@@ -1295,6 +1591,8 @@ public class ProcessedFileLogger {
     private static final String OTHER_SQL = "recording_id IN (" + sqlList(ProcessedRecord.OTHER_IDS) + ")";
     private static final String SUCCESS_SQL = "(recording_id IS NULL OR recording_id NOT IN ("
         + sqlList(ProcessedRecord.FAILED_IDS) + ", " + sqlList(ProcessedRecord.OTHER_IDS) + "))";
+    private static final String MISSING_MB_CREDITS_SQL =
+        "(mb_missing_credits IS NOT NULL AND mb_missing_credits <> '' AND mb_missing_credits <> 'NONE')";
 
     private static String likePattern(String keyword) {
         StringBuilder sb = new StringBuilder("%");
@@ -1324,6 +1622,13 @@ public class ProcessedFileLogger {
         if (album != null) {
             where.append(" AND album = ?");
             params.add(album);
+        }
+        if (q.missingMbCreditsOnly) {
+            if (mbMissingCreditsColumnAvailable) {
+                where.append(" AND ").append(SUCCESS_SQL).append(" AND ").append(MISSING_MB_CREDITS_SQL);
+            } else {
+                where.append(" AND 1=0");
+            }
         }
         return where.toString();
     }
@@ -1361,7 +1666,9 @@ public class ProcessedFileLogger {
         return "file_path, file_name, recording_id, artist, title, album, processed_time"
             + (releaseGroupIdColumnAvailable ? ", release_group_id" : "")
             + (targetFilePathColumnAvailable ? ", target_file_path" : "")
-            + (folderPathColumnAvailable ? ", folder_path" : "");
+            + (folderPathColumnAvailable ? ", folder_path" : "")
+            + (mbReleaseIdColumnAvailable ? ", mb_release_id" : "")
+            + (mbMissingCreditsColumnAvailable ? ", mb_missing_credits" : "");
     }
 
     private ProcessedRecord mapRow(ResultSet rs) throws SQLException {
@@ -1377,6 +1684,10 @@ public class ProcessedFileLogger {
         if (releaseGroupIdColumnAvailable) r.releaseGroupId = emptyToNull(rs.getString("release_group_id"));
         if (targetFilePathColumnAvailable) r.targetFilePath = emptyToNull(rs.getString("target_file_path"));
         if (folderPathColumnAvailable) r.folderPath = emptyToNull(rs.getString("folder_path"));
+        if (mbReleaseIdColumnAvailable) r.mbReleaseId = emptyToNull(rs.getString("mb_release_id"));
+        if (mbMissingCreditsColumnAvailable) {
+            r.mbMissingCredits = MbMissingCreditsEvaluator.normalizeEncoded(emptyToNull(rs.getString("mb_missing_credits")));
+        }
         r.status = ProcessedRecord.classify(r.recordingId);
         return r;
     }
@@ -1712,6 +2023,13 @@ public class ProcessedFileLogger {
                 params.add(pattern);
             }
         }
+        if (q != null && q.missingMbCreditsOnly) {
+            if (mbMissingCreditsColumnAvailable) {
+                havingClauses.add("SUM(CASE WHEN " + SUCCESS_SQL + " AND " + MISSING_MB_CREDITS_SQL + " THEN 1 ELSE 0 END) > 0");
+            } else {
+                havingClauses.add("1=0");
+            }
+        }
         if (!havingClauses.isEmpty()) {
             sql.append(" HAVING ").append(String.join(" AND ", havingClauses));
         }
@@ -1932,6 +2250,9 @@ public class ProcessedFileLogger {
             r.processedTime = emptyToNull(parts[5]);
             r.releaseGroupId = parts.length >= 7 ? emptyToNull(parts[6]) : null;
             r.targetFilePath = parts.length >= 8 ? emptyToNull(parts[7]) : null;
+            r.mbReleaseId = parts.length >= 9 ? emptyToNull(parts[8]) : null;
+            r.mbMissingCredits = parts.length >= 10
+                ? MbMissingCreditsEvaluator.normalizeEncoded(emptyToNull(parts[9])) : null;
             r.status = ProcessedRecord.classify(r.recordingId);
             byPath.remove(r.filePath);
             byPath.put(r.filePath, r);
@@ -1946,6 +2267,11 @@ public class ProcessedFileLogger {
         List<ProcessedRecord> result = new ArrayList<>();
         for (ProcessedRecord r : readFileRecords()) {
             if (album != null && !album.equals(r.album)) continue;
+            if (q.missingMbCreditsOnly
+                    && (r.status != ProcessedRecord.Status.SUCCESS
+                        || !MbMissingCreditsEvaluator.isMissing(r.mbMissingCredits))) {
+                continue;
+            }
             if (kw != null && !(containsIgnoreCase(r.filePath, kw) || containsIgnoreCase(r.artist, kw)
                     || containsIgnoreCase(r.title, kw) || containsIgnoreCase(r.album, kw))) {
                 continue;

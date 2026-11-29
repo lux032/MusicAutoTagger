@@ -214,6 +214,10 @@ public class RecoveryService implements AutoCloseable {
         return searchQueueService;
     }
 
+    public OnlineIdentificationService getOnlineIdentificationService() {
+        return onlineIdentificationService;
+    }
+
     private void recoverPendingReplacements() {
         trashService.recoverPendingReplacements();
     }
@@ -327,16 +331,19 @@ public class RecoveryService implements AutoCloseable {
                 Path preOrigin = meaningful(tr.getOriginPath()) ? Path.of(tr.getOriginPath()) : null;
                 migrations.add(buildRecoveryRecordMigration(
                     isolated, fallback, parseSourceType(tr.getSourceType()), preOrigin, output,
-                    tr.getRecordingId(), tr.getArtist(), tr.getTitle(), tr.getAlbum(), tr.getReleaseGroupId()));
+                    tr.getRecordingId(), tr.getArtist(), tr.getTitle(), tr.getAlbum(), tr.getReleaseGroupId(),
+                    tr.getMbReleaseId(), tr.getMbMissingCredits()));
             } else if (tr.isReprocessSource()) {
                 List<String> delTemp = (isolated != null && !sameNormalizedPath(isolated, output))
                     ? List.of(isolated.getAbsolutePath()) : List.of();
                 migrations.add(new ProcessedFileLogger.RecordMigration(
                     output, tr.getRecordingId(), tr.getArtist(), tr.getTitle(), tr.getAlbum(),
-                    tr.getReleaseGroupId(), output.getAbsolutePath(), null, delTemp, List.of()));
+                    tr.getReleaseGroupId(), output.getAbsolutePath(), null, delTemp, List.of(),
+                    tr.getMbReleaseId(), tr.getMbMissingCredits()));
             } else if (isolated != null) {
                 processedLogger.markFileAsProcessed(isolated, tr.getRecordingId(), tr.getArtist(),
-                    tr.getTitle(), tr.getAlbum(), tr.getReleaseGroupId(), output.getAbsolutePath());
+                    tr.getTitle(), tr.getAlbum(), tr.getReleaseGroupId(), output.getAbsolutePath(),
+                    tr.getMbReleaseId(), tr.getMbMissingCredits());
             }
         }
         if (!migrations.isEmpty() && !processedLogger.applyRecordMigrationsAtomically(migrations)) {
@@ -1806,12 +1813,28 @@ public class RecoveryService implements AutoCloseable {
                                            String title,
                                            String album,
                                            String releaseGroupId) {
+        recordRecoveredArchiveFile(isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin,
+            finalOutputFile, recordingId, artist, title, album, releaseGroupId, null, null);
+    }
+
+    public void recordRecoveredArchiveFile(File isolatedFile,
+                                           File fallbackIsolatedFile,
+                                           SourceType sourceType,
+                                           Path preResolvedOrigin,
+                                           File finalOutputFile,
+                                           String recordingId,
+                                           String artist,
+                                           String title,
+                                           String album,
+                                           String releaseGroupId,
+                                           String mbReleaseId,
+                                           String mbMissingCredits) {
         if (processedLogger == null || finalOutputFile == null) {
             return;
         }
         ProcessedFileLogger.RecordMigration migration = buildRecoveryRecordMigration(
             isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin, finalOutputFile,
-            recordingId, artist, title, album, releaseGroupId);
+            recordingId, artist, title, album, releaseGroupId, mbReleaseId, mbMissingCredits);
         if (!processedLogger.applyRecordMigrationsAtomically(List.of(migration))) {
             throw new IllegalStateException("Failed to persist recovered archive record for " + finalOutputFile);
         }
@@ -1827,6 +1850,22 @@ public class RecoveryService implements AutoCloseable {
                                                                              String title,
                                                                              String album,
                                                                              String releaseGroupId) {
+        return buildRecoveryRecordMigration(isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin,
+            finalOutputFile, recordingId, artist, title, album, releaseGroupId, null, null);
+    }
+
+    private ProcessedFileLogger.RecordMigration buildRecoveryRecordMigration(File isolatedFile,
+                                                                             File fallbackIsolatedFile,
+                                                                             SourceType sourceType,
+                                                                             Path preResolvedOrigin,
+                                                                             File finalOutputFile,
+                                                                             String recordingId,
+                                                                             String artist,
+                                                                             String title,
+                                                                             String album,
+                                                                             String releaseGroupId,
+                                                                             String mbReleaseId,
+                                                                             String mbMissingCredits) {
         Path origin = preResolvedOrigin != null
             ? preResolvedOrigin
             : resolveOriginForRecovery(isolatedFile, fallbackIsolatedFile, sourceType).orElse(null);
@@ -1877,7 +1916,8 @@ public class RecoveryService implements AutoCloseable {
 
         return new ProcessedFileLogger.RecordMigration(
             upsertFile, recordingId, artist, title, album, releaseGroupId,
-            finalTargetPath, null, unconditionalDeletes, failedOnlyDeletes);
+            finalTargetPath, null, unconditionalDeletes, failedOnlyDeletes,
+            mbReleaseId, mbMissingCredits);
     }
 
     private void collectOriginDeleteCandidates(Path origin, Set<String> out) {
@@ -3573,7 +3613,8 @@ public class RecoveryService implements AutoCloseable {
             ProcessedRecord rec = recs.get(0);
             migrations.add(buildRecoveryRecordMigration(
                 source, fallbackIsolated, sourceType, null, finalTarget,
-                rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId));
+                rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId,
+                rec.mbReleaseId, rec.mbMissingCredits));
         }
         if (!migrations.isEmpty() && !processedLogger.applyRecordMigrationsAtomically(migrations)) {
             throw new IOException("recovery.record.persist.failed");
@@ -3603,7 +3644,8 @@ public class RecoveryService implements AutoCloseable {
             var rec = recs.get(0);
             processedLogger.removeProcessedRecord(source);
             processedLogger.markFileAsProcessed(finalTarget, rec.recordingId,
-                rec.artist, rec.title, rec.album, rec.releaseGroupId, finalTarget.getAbsolutePath());
+                rec.artist, rec.title, rec.album, rec.releaseGroupId, finalTarget.getAbsolutePath(),
+                rec.mbReleaseId, rec.mbMissingCredits);
         }
     }
 

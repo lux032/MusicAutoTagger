@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS processed_files (
     release_group_id VARCHAR(100) COMMENT 'MusicBrainz Release Group ID（封面缓存的 key，仪表板缩略图用）',
     target_file_path VARCHAR(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL COMMENT '归档目标文件绝对路径（仪表板内嵌封面兜底用）',
     folder_path VARCHAR(768) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL COMMENT '专辑根目录路径（文件夹视图 SQL 分页索引）',
+    mb_release_id VARCHAR(100) NULL COMMENT 'MusicBrainz Release MBID',
+    mb_missing_credits VARCHAR(16) NULL COMMENT 'MusicBrainz 远端幕后人员缺失标记（NULL=未检测, NONE=完整, C/L/A 逗号组合=缺失角色）',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '记录创建时间',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '记录更新时间',
     INDEX idx_file_hash (file_hash),

@@ -528,14 +528,16 @@ public class CoverMissingService implements AutoCloseable {
             if (recoverySource && recoveryService != null) {
                 recoveryService.recordRecoveredArchiveFile(
                     source, fallbackIsolated, sourceType, null, target,
-                    rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId);
+                    rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId,
+                    rec.mbReleaseId, rec.mbMissingCredits);
             } else {
                 List<String> del = source.toPath().toAbsolutePath().normalize()
                     .equals(target.toPath().toAbsolutePath().normalize())
                     ? List.of() : List.of(source.getAbsolutePath());
                 reprocessMigrations.add(new ProcessedFileLogger.RecordMigration(
                     target, rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId,
-                    target.getAbsolutePath(), null, del, List.of()));
+                    target.getAbsolutePath(), null, del, List.of(),
+                    rec.mbReleaseId, rec.mbMissingCredits));
             }
         }
         if (!reprocessMigrations.isEmpty() && !processedLogger.applyRecordMigrationsAtomically(reprocessMigrations)) {

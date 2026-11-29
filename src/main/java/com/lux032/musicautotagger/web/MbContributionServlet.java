@@ -113,6 +113,37 @@ public class MbContributionServlet extends HttpServlet {
                     respond(resp, 200, detailResponse(view, true));
                     return;
                 }
+                case "update-credits": {
+                    String id = requireId(body, resp);
+                    if (id == null) return;
+                    MusicBrainzContributionService.CreditsPatch patch = parseCreditsPatchStrict(body);
+                    MusicBrainzContributionService.DetailView view = contributionService.updateCredits(id, patch);
+                    respond(resp, 200, detailResponse(view, true));
+                    return;
+                }
+                case "apply-local-credits": {
+                    String id = requireId(body, resp);
+                    if (id == null) return;
+                    MusicBrainzContributionService.ApplyLocalCreditsResponse res =
+                        contributionService.applyLocalCredits(id);
+                    Map<String, Object> out = detailResponse(res.detail(), true);
+                    out.put("updatedFiles", res.updatedFiles());
+                    out.put("skippedTracks", res.skippedTracks());
+                    respond(resp, 200, out);
+                    return;
+                }
+                case "recheck-remote-credits": {
+                    String id = requireId(body, resp);
+                    if (id == null) return;
+                    MusicBrainzContributionService.RecheckRemoteCreditsResponse res =
+                        contributionService.recheckRemoteCredits(id);
+                    Map<String, Object> out = detailResponse(res.detail(), true);
+                    out.put("syncedRecordCount", res.syncedRecordCount());
+                    out.put("remainingMissingTrackCount", res.remainingMissingTrackCount());
+                    out.put("allComplete", res.allComplete());
+                    respond(resp, 200, out);
+                    return;
+                }
                 case "link-release": {
                     String id = requireId(body, resp);
                     if (id == null) return;
@@ -174,8 +205,10 @@ public class MbContributionServlet extends HttpServlet {
 
     private void handleList(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         String statusParam = trimToNull(req.getParameter("status"));
+        String kindParam = trimToNull(req.getParameter("kind"));
         String actionableParam = trimToNull(req.getParameter("actionableOnly"));
         MbContributionItem.Status filter = null;
+        MbContributionItem.Kind kindFilter = null;
         boolean actionableOnly = "true".equalsIgnoreCase(actionableParam) || "1".equals(actionableParam);
 
         if (statusParam != null) {
@@ -190,10 +223,18 @@ public class MbContributionServlet extends HttpServlet {
                 }
             }
         }
+        if (kindParam != null && !"ALL".equalsIgnoreCase(kindParam)) {
+            try {
+                kindFilter = MbContributionItem.Kind.valueOf(kindParam.toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                respond(resp, 400, Map.of("error", "invalid.kind"));
+                return;
+            }
+        }
 
         String q = trimToNull(req.getParameter("q"));
         String qLower = q == null ? null : q.toLowerCase(Locale.ROOT);
-        List<MbContributionItem> items = contributionService.list(filter, actionableOnly);
+        List<MbContributionItem> items = contributionService.list(filter, kindFilter, actionableOnly);
         List<Map<String, Object>> summaries = new ArrayList<>();
         for (MbContributionItem item : items) {
             if (qLower != null && !matchesQuery(item, qLower)) {
@@ -265,6 +306,7 @@ public class MbContributionServlet extends HttpServlet {
         MbContributionItem.ReleaseDraft d = item.getDraft();
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", item.getId());
+        m.put("kind", item.effectiveKind().name());
         m.put("reviewItemId", item.getReviewItemId());
         m.put("status", item.getStatus() == null ? null : item.getStatus().name());
         m.put("checkCase", item.getCheckCase() == null ? null : item.getCheckCase().name());
@@ -292,6 +334,10 @@ public class MbContributionServlet extends HttpServlet {
         m.put("backfilledFileCount", item.getBackfilledFileCount());
         m.put("acoustIdSubmittedAt", item.getAcoustIdSubmittedAt());
         m.put("acoustIdSubmittedCount", item.getAcoustIdSubmittedCount());
+        m.put("localCreditsWrittenAt", item.getLocalCreditsWrittenAt());
+        m.put("localCreditsWrittenCount", item.getLocalCreditsWrittenCount());
+        m.put("remoteCreditsCheckedAt", item.getRemoteCreditsCheckedAt());
+        m.put("remainingMissingTrackCount", item.getRemainingMissingTrackCount());
         m.put("createdAt", item.getCreatedAt());
         m.put("updatedAt", item.getUpdatedAt());
         m.put("checkedAt", item.getCheckedAt());
@@ -380,6 +426,123 @@ public class MbContributionServlet extends HttpServlet {
         if (v instanceof String s) return s;
         throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
             key + " 必须为字符串");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MusicBrainzContributionService.CreditsPatch parseCreditsPatchStrict(Map<String, Object> body)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        List<MusicBrainzContributionService.TrackCreditsPatch> tracks = null;
+        if (body.containsKey("tracks") && body.get("tracks") != null) {
+            Object rawTracks = body.get("tracks");
+            if (!(rawTracks instanceof List<?> list)) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                    "tracks 必须为数组");
+            }
+            tracks = new ArrayList<>(list.size());
+            for (Object item : list) {
+                if (!(item instanceof Map<?, ?> rawMap)) {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                        "tracks 元素必须为对象");
+                }
+                Map<String, Object> tm = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> e : rawMap.entrySet()) {
+                    if (e.getKey() != null) tm.put(String.valueOf(e.getKey()), e.getValue());
+                }
+                tracks.add(new MusicBrainzContributionService.TrackCreditsPatch(
+                    optionalStrictInt(tm, "discNo", 1),
+                    optionalStrictInt(tm, "trackNo", 1),
+                    presentStrictString(tm, "recordingId"),
+                    optionalStringList(tm, "composers"),
+                    optionalStringList(tm, "lyricists"),
+                    optionalStringList(tm, "arrangers"),
+                    optionalBoolean(tm, "clearComposer"),
+                    optionalBoolean(tm, "clearLyricist"),
+                    optionalBoolean(tm, "clearArranger"),
+                    presentStrictString(tm, "composerSource"),
+                    presentStrictString(tm, "lyricistSource"),
+                    presentStrictString(tm, "arrangerSource"),
+                    optionalStrictInt(tm, "composerConflictIndex", 0),
+                    optionalStrictInt(tm, "lyricistConflictIndex", 0),
+                    optionalStrictInt(tm, "arrangerConflictIndex", 0)
+                ));
+            }
+        }
+
+        Map<String, String> overrides = null;
+        if (body.containsKey("entityMbidOverrides") && body.get("entityMbidOverrides") != null) {
+            Object rawMap = body.get("entityMbidOverrides");
+            if (!(rawMap instanceof Map<?, ?> m)) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                    "entityMbidOverrides 必须为对象");
+            }
+            overrides = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                if (e.getKey() == null) {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                        "entityMbidOverrides 人物名不能为空");
+                }
+                String k = String.valueOf(e.getKey());
+                Object v = e.getValue();
+                if (v == null) {
+                    overrides.put(k, "");
+                } else if (v instanceof String s) {
+                    overrides.put(k, s);
+                } else {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                        "entityMbidOverrides 值必须为字符串");
+                }
+            }
+        }
+        return new MusicBrainzContributionService.CreditsPatch(tracks, overrides);
+    }
+
+    private static Integer optionalStrictInt(Map<String, Object> map, String key, int minValue)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        if (!map.containsKey(key) || map.get(key) == null) return null;
+        Object v = map.get(key);
+        if (v instanceof Number n) {
+            double d = n.doubleValue();
+            if (!Double.isFinite(d) || Math.floor(d) != d || d < minValue || d > Integer.MAX_VALUE) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                    key + " 必须为不小于 " + minValue + " 的合法整数");
+            }
+            return (int) d;
+        }
+        throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", key + " 必须为整数");
+    }
+
+    private static Boolean optionalBoolean(Map<String, Object> map, String key)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        if (!map.containsKey(key) || map.get(key) == null) return null;
+        Object v = map.get(key);
+        if (v instanceof Boolean b) return b;
+        throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", key + " 必须为布尔值");
+    }
+
+    private static List<String> optionalStringList(Map<String, Object> map, String key)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        if (!map.containsKey(key) || map.get(key) == null) return null;
+        Object v = map.get(key);
+        if (v instanceof List<?> raw) {
+            List<String> out = new ArrayList<>(raw.size());
+            for (Object el : raw) {
+                if (!(el instanceof String s)) {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                        key + " 必须为字符串数组");
+                }
+                out.add(s);
+            }
+            return out;
+        }
+        if (v instanceof String s) {
+            List<String> out = new ArrayList<>();
+            for (String part : s.split("[,;、；]")) {
+                if (part != null && !part.isBlank()) out.add(part.trim());
+            }
+            return out;
+        }
+        throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+            key + " 必须为字符串数组或逗号分隔字符串");
     }
 
     private static boolean matchesQuery(MbContributionItem item, String qLower) {

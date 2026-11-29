@@ -643,7 +643,11 @@ public class MusicBrainzReleaseBackfillService {
                 existing.targetFilePath,
                 origTime,
                 List.of(),
-                List.of()
+                List.of(),
+                detail.releaseId(),
+                pair.officialTrack().mbMissingCredits() != null
+                    ? pair.officialTrack().mbMissingCredits()
+                    : existing.mbMissingCredits
             ));
         }
         if (migrations.isEmpty()) {

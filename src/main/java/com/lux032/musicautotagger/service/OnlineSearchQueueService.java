@@ -48,7 +48,8 @@ public class OnlineSearchQueueService implements AutoCloseable {
         RECOVERY_MANUAL,
         MISSING_TRACKS_AUTO,
         MISSING_COVER_MANUAL,
-        MISSING_COVER_AUTO
+        MISSING_COVER_AUTO,
+        MB_CREDITS_ENRICH
     }
 
     public enum Status {
@@ -63,6 +64,7 @@ public class OnlineSearchQueueService implements AutoCloseable {
     private final ReviewQueueService reviewQueue;
     private final OnlineIdentificationService onlineIdentificationService;
     private volatile CoverSearchService coverSearchService;
+    private volatile MusicBrainzCreditsEnrichmentService mbCreditsEnrichmentService;
     private final ExecutorService workers;
     private final Object lock = new Object();
     private final AtomicLong orderGenerator = new AtomicLong(1);
@@ -95,6 +97,14 @@ public class OnlineSearchQueueService implements AutoCloseable {
 
     public void setCoverSearchService(CoverSearchService coverSearchService) {
         this.coverSearchService = coverSearchService;
+    }
+
+    public void setMbCreditsEnrichmentService(MusicBrainzCreditsEnrichmentService service) {
+        this.mbCreditsEnrichmentService = service;
+    }
+
+    public boolean isMbCreditsEnrichAvailable() {
+        return mbCreditsEnrichmentService != null && isAvailable();
     }
 
     public boolean isCoverSearchAvailable() {
@@ -371,6 +381,66 @@ public class OnlineSearchQueueService implements AutoCloseable {
         return Map.of("enqueued", enqueued, "skipped", skipped);
     }
 
+    /**
+     * 为已有 MusicBrainz Release 的缺幕后人员专辑/单曲入队 LLM 幕后人员补全任务（手动高优先级）。
+     */
+    public EnqueueResult enqueueMbCreditsEnrich(MusicBrainzCreditsEnrichmentService.EnrichmentRequest request)
+            throws IOException {
+        if (closed) {
+            throw new IOException("search.queue.closed");
+        }
+        if (mbCreditsEnrichmentService == null || !isAvailable()) {
+            throw new IOException("llm.web.search.unavailable");
+        }
+        if (request == null) {
+            throw new IOException("invalid.request");
+        }
+        String releaseId = MusicBrainzArtistCache.normalizeValidMbid(request.releaseId());
+        if (releaseId == null) {
+            throw new IOException("mb.credits.release.missing");
+        }
+        // 严格按 Release 维度统一去重，杜绝同专辑整张任务与单曲任务并发修改同一张补录卡片
+        String dedupKey = "mb-credits:" + releaseId;
+        String label = (request.displayLabel() != null && !request.displayLabel().isBlank())
+            ? request.displayLabel().trim()
+            : ("Release " + releaseId.substring(0, 8));
+        int trackCount = request.tracks() == null || request.tracks().isEmpty() ? 1 : request.tracks().size();
+
+        synchronized (lock) {
+            if (closed) {
+                return new EnqueueResult(null, false, false);
+            }
+            SearchTask existing = findActiveLocked(Origin.MB_CREDITS_ENRICH, dedupKey, null);
+            if (existing != null) {
+                return new EnqueueResult(taskToView(existing, queuePositionLocked(existing.id)), true, false);
+            }
+            SearchTask task = new SearchTask();
+            task.id = UUID.randomUUID().toString();
+            task.origin = Origin.MB_CREDITS_ENRICH;
+            task.priority = PRIORITY_MANUAL;
+            task.orderSeq = orderGenerator.getAndIncrement();
+            task.folderPath = dedupKey;
+            task.rawFolderPath = request.folderPath();
+            task.folderName = label;
+            task.fileCount = trackCount;
+            task.mbCreditsRequest = request;
+            task.engine = onlineIdentificationService != null ? onlineIdentificationService.activeProviderName() : "native";
+            task.status = Status.QUEUED;
+            task.stageCode = "QUEUED";
+            task.stepIndex = 0;
+            task.round = 1;
+            task.percent = 0;
+            task.createdAt = System.currentTimeMillis();
+            task.updatedAt = task.createdAt;
+
+            queued.add(task);
+            tasksById.put(task.id, task);
+            sortQueuedLocked();
+            dispatchNextLocked();
+            return new EnqueueResult(taskToView(task, queuePositionLocked(task.id)), false, false);
+        }
+    }
+
     private EnqueueResult enqueueInternal(Origin origin, int priority, String sourceType, String relativePath,
                                           String canonicalPath, String rawPath, String folderName,
                                           String reviewItemId, int fileCount, boolean analyzeCover) {
@@ -546,7 +616,12 @@ public class OnlineSearchQueueService implements AutoCloseable {
         }
 
         EnqueueResult result;
-        if (old.origin == Origin.MISSING_COVER_AUTO || old.origin == Origin.MISSING_COVER_MANUAL) {
+        if (old.origin == Origin.MB_CREDITS_ENRICH) {
+            if (old.mbCreditsRequest == null) {
+                throw new IOException("item.not.found");
+            }
+            result = enqueueMbCreditsEnrich(old.mbCreditsRequest);
+        } else if (old.origin == Origin.MISSING_COVER_AUTO || old.origin == Origin.MISSING_COVER_MANUAL) {
             if (old.reviewItemId == null) {
                 throw new IOException("item.not.found");
             }
@@ -620,6 +695,9 @@ public class OnlineSearchQueueService implements AutoCloseable {
                 next.engine = (coverSearchService != null && coverSearchService.isAiSearchAvailable())
                     ? coverSearchService.activeProviderName() : "itunes";
                 next.stageCode = "COVER_LOCAL_CHECK";
+            } else if (next.origin == Origin.MB_CREDITS_ENRICH) {
+                next.engine = onlineIdentificationService != null ? onlineIdentificationService.activeProviderName() : next.engine;
+                next.stageCode = "MB_CREDITS_FETCH_MB";
             } else {
                 next.engine = onlineIdentificationService != null ? onlineIdentificationService.activeProviderName() : next.engine;
                 next.stageCode = "COLLECTING";
@@ -706,6 +784,23 @@ public class OnlineSearchQueueService implements AutoCloseable {
             }
 
             OnlineIdentificationService.SearchProgressListener listener = progress -> applyProgress(task, progress);
+            if (task.origin == Origin.MB_CREDITS_ENRICH) {
+                MusicBrainzCreditsEnrichmentService.EnrichmentResult enrichRes =
+                    mbCreditsEnrichmentService.enrich(task.mbCreditsRequest, listener);
+                if (task.cancelRequested || Thread.currentThread().isInterrupted()) {
+                    if (enrichRes != null && enrichRes.item() != null && enrichRes.item().getId() != null) {
+                        synchronized (lock) {
+                            task.contributionId = enrichRes.item().getId();
+                            task.round1Saved = true;
+                        }
+                    }
+                    finishCancelled(task);
+                    return;
+                }
+                finishMbCreditsSucceeded(task, enrichRes);
+                return;
+            }
+
             File folder = new File(task.rawFolderPath != null ? task.rawFolderPath : task.folderPath);
             ReviewItem result;
             if (task.origin == Origin.MISSING_COVER_AUTO || task.origin == Origin.MISSING_COVER_MANUAL) {
@@ -728,10 +823,12 @@ public class OnlineSearchQueueService implements AutoCloseable {
 
             finishSucceeded(task, result);
         } catch (InterruptedException interrupted) {
+            attachPartialContributionIfPresent(task, interrupted);
             Thread.currentThread().interrupt();
             finishCancelled(task);
         } catch (Exception e) {
             if (task.cancelRequested || Thread.currentThread().isInterrupted() || isInterruptedCause(e)) {
+                attachPartialContributionIfPresent(task, e);
                 finishCancelled(task);
             } else {
                 finishFailed(task, e);
@@ -803,6 +900,34 @@ public class OnlineSearchQueueService implements AutoCloseable {
         } else {
             LogCollector.addLog("SUCCESS", "LLM 联网搜索完成: " + task.folderName
                 + "（候选 " + candCount + "，线索 " + clueCount + "）");
+        }
+    }
+
+    private void finishMbCreditsSucceeded(SearchTask task, MusicBrainzCreditsEnrichmentService.EnrichmentResult res) {
+        String contribId = (res != null && res.item() != null) ? res.item().getId() : null;
+        boolean alreadyComplete = res != null && res.alreadyCompleteInMb();
+        int enrichedTracks = res == null ? 0 : res.enrichedTrackCount();
+        int resolvedCreators = res == null ? 0 : res.resolvedCreatorCount();
+        synchronized (lock) {
+            running.remove(task);
+            task.contributionId = contribId;
+            task.alreadyCompleteInMb = alreadyComplete;
+            task.status = Status.SUCCEEDED;
+            task.stageCode = "DONE";
+            task.stepIndex = 4;
+            task.percent = 100;
+            task.candidateCount = enrichedTracks;
+            task.clueCount = resolvedCreators;
+            task.finishedAt = System.currentTimeMillis();
+            task.updatedAt = task.finishedAt;
+            recordFinishedLocked(task);
+            dispatchNextLocked();
+        }
+        if (alreadyComplete) {
+            LogCollector.addLog("SUCCESS", "MusicBrainz 远端幕后人员已完整，已同步更新记录标识: " + task.folderName);
+        } else {
+            LogCollector.addLog("SUCCESS", "幕后人员联网补全完成: " + task.folderName
+                + "（补全曲目 " + enrichedTracks + " 首，解析创作者 MBID " + resolvedCreators + " 位）");
         }
     }
 
@@ -1058,6 +1183,10 @@ public class OnlineSearchQueueService implements AutoCloseable {
         return origin == Origin.MISSING_COVER_AUTO || origin == Origin.MISSING_COVER_MANUAL;
     }
 
+    private static boolean isMbCreditsOrigin(Origin origin) {
+        return origin == Origin.MB_CREDITS_ENRICH;
+    }
+
     private SearchTask findActiveLocked(Origin origin, String canonicalPath, String reviewItemId) {
         for (SearchTask t : running) {
             if (sameTarget(t, origin, canonicalPath, reviewItemId)) return t;
@@ -1070,6 +1199,9 @@ public class OnlineSearchQueueService implements AutoCloseable {
 
     private boolean sameTarget(SearchTask t, Origin origin, String canonicalPath, String reviewItemId) {
         if (isCoverOrigin(t.origin) != isCoverOrigin(origin)) {
+            return false;
+        }
+        if (isMbCreditsOrigin(t.origin) != isMbCreditsOrigin(origin)) {
             return false;
         }
         if (reviewItemId != null && reviewItemId.equals(t.reviewItemId)) {
@@ -1095,6 +1227,21 @@ public class OnlineSearchQueueService implements AutoCloseable {
     private void sortQueuedLocked() {
         queued.sort(Comparator.comparingInt((SearchTask t) -> t.priority)
             .thenComparingLong(t -> t.orderSeq));
+    }
+
+    private void attachPartialContributionIfPresent(SearchTask task, Throwable t) {
+        Throwable cur = t;
+        while (cur != null) {
+            if (cur instanceof MusicBrainzCreditsEnrichmentService.PartialSavedInterruptedException pe
+                    && pe.getContributionId() != null && !pe.getContributionId().isBlank()) {
+                synchronized (lock) {
+                    task.contributionId = pe.getContributionId();
+                    task.round1Saved = true;
+                }
+                return;
+            }
+            cur = cur.getCause();
+        }
     }
 
     private boolean isInterruptedCause(Throwable t) {
@@ -1150,6 +1297,9 @@ public class OnlineSearchQueueService implements AutoCloseable {
         private volatile String rawFolderPath;
         private volatile String folderName;
         private volatile String reviewItemId;
+        private volatile String contributionId;
+        private volatile boolean alreadyCompleteInMb;
+        private volatile MusicBrainzCreditsEnrichmentService.EnrichmentRequest mbCreditsRequest;
         private volatile int fileCount;
         private volatile boolean analyzeCover;
         private volatile String customQuery;
@@ -1195,6 +1345,8 @@ public class OnlineSearchQueueService implements AutoCloseable {
             m.put("folderPath", folderPath);
             m.put("folderName", folderName);
             m.put("reviewItemId", reviewItemId);
+            m.put("contributionId", contributionId);
+            m.put("alreadyCompleteInMb", alreadyCompleteInMb);
             m.put("fileCount", fileCount);
             m.put("engine", engine);
             m.put("status", status.name());

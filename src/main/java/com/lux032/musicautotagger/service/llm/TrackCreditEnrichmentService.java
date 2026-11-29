@@ -137,12 +137,21 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
         return enrich(candidate, Map.of(), progress);
     }
 
+    public EnrichmentSummary enrich(ReviewItem.OnlineCandidate candidate,
+                                    Map<String, MusicMetadata> existingBaseCreditsByPath,
+                                    WebSearchClient.ProgressListener progress) {
+        return enrich(candidate, existingBaseCreditsByPath, Map.of(), progress);
+    }
+
     /**
      * 对单个候选专辑执行幕后人员补全。所有核验通过的结果会直接写入 {@code candidate.getTracks()}。
-     * 若执行过程中线程被中断，立即保留已完成的阶段核验结果，恢复中断标记并返回 {@code interrupted=true}。
+     *
+     * @param existingBaseCreditsByPath 已具备可信基线的角色（如 MB 远端已有关系），对应角色将直接跳过检索
+     * @param localCreditHintsByPath    未核验的本地音频标签线索（绝不跳过检索，也不视为核验证据，仅作检索与消歧提示）
      */
     public EnrichmentSummary enrich(ReviewItem.OnlineCandidate candidate,
                                     Map<String, MusicMetadata> existingBaseCreditsByPath,
+                                    Map<String, MusicMetadata> localCreditHintsByPath,
                                     WebSearchClient.ProgressListener progress) {
         if (candidate == null || candidate.getTracks() == null || candidate.getTracks().isEmpty()
                 || config == null || !config.isOnlineCreditsEnrichEnabled()
@@ -156,6 +165,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             return new EnrichmentSummary(0, 0, 0, null, List.of(), false);
         }
         Map<String, MusicMetadata> baseCredits = existingBaseCreditsByPath == null ? Map.of() : existingBaseCreditsByPath;
+        Map<String, MusicMetadata> localHints = localCreditHintsByPath == null ? Map.of() : localCreditHintsByPath;
         if (!hasAnyMissingCredit(targetTracks, baseCredits)) {
             return new EnrichmentSummary(0, 0, 0, null, List.of(), false);
         }
@@ -184,7 +194,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
 
         try {
             // ==================== Stage 1: 开放域专辑级首轮 ====================
-            List<String> stage1Queries = buildStage1Queries(candidate, targetTracks);
+            List<String> stage1Queries = buildStage1Queries(candidate, targetTracks, baseCredits, localHints);
             List<WebSearchClient.Citation> stage1Hits = new ArrayList<>();
             for (int i = 0; i < stage1Queries.size() && searchCalls < maxSearchCalls; i++) {
                 checkInterrupted();
@@ -227,7 +237,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             checkInterrupted();
             notifyProgress(progress, "CREDITS_VERIFYING", 1, 1 + maxFollowUpRounds, citationPool.size(), null);
             totalUsage = mergeUsage(totalUsage, runExtractionAndVerify(
-                candidate, targetTracks, baseCredits, stage1Pages, stage1Hits,
+                candidate, targetTracks, baseCredits, localHints, stage1Pages, stage1Hits,
                 fetchedPages, citationPool, artist, applyProbable, false));
 
             // ==================== Stage 2: 状态压缩受控补漏微循环 ====================
@@ -244,7 +254,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
                 notifyProgress(progress, "CREDITS_GAP_FILL", round, maxFollowUpRounds, citationPool.size(), null);
 
                 String compressedState = buildCompressedStateJson(
-                    candidate, targetTracks, baseCredits, triedQueries, fetchedPages.keySet(), applyProbable);
+                    candidate, targetTracks, baseCredits, localHints, triedQueries, fetchedPages.keySet(), applyProbable);
                 LlmClient.LlmResponse planResp = llmClient.complete(
                     PLANNER_SYSTEM,
                     "COMPRESSED CREDIT STATE:\n" + compressedState,
@@ -304,7 +314,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
                 checkInterrupted();
                 notifyProgress(progress, "CREDITS_VERIFYING", round + 1, 1 + maxFollowUpRounds, citationPool.size(), null);
                 totalUsage = mergeUsage(totalUsage, runExtractionAndVerify(
-                    candidate, targetTracks, baseCredits, roundPages, roundHits,
+                    candidate, targetTracks, baseCredits, localHints, roundPages, roundHits,
                     fetchedPages, citationPool, artist, applyProbable, true));
             }
         } catch (InterruptedException ie) {
@@ -332,6 +342,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             ReviewItem.OnlineCandidate candidate,
             List<ReviewItem.OnlineTrack> targetTracks,
             Map<String, MusicMetadata> baseCredits,
+            Map<String, MusicMetadata> localHints,
             Map<String, WebPageFetcher.FetchedPage> newPagesOnly,
             List<WebSearchClient.Citation> newCitationsOnly,
             Map<String, WebPageFetcher.FetchedPage> allFetchedPages,
@@ -348,7 +359,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
 
         if (isFollowUp) {
             userPrompt.append("\nEXISTING COMPRESSED CREDIT STATE (update ONLY missing/upgradable roles or report genuine conflicts; do NOT repeat already-verified unchanged evidence):\n")
-                .append(buildCompressedStateJson(candidate, targetTracks, baseCredits, Set.of(), Set.of(), applyProbable))
+                .append(buildCompressedStateJson(candidate, targetTracks, baseCredits, localHints, Set.of(), Set.of(), applyProbable))
                 .append('\n');
         } else {
             userPrompt.append("\nTRACKS TO EXTRACT:\n");
@@ -356,7 +367,16 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
                 ReviewItem.OnlineTrack t = targetTracks.get(i);
                 userPrompt.append(i + 1).append(". index=").append(i + 1)
                     .append(" title=\"").append(sanitizeUntrusted(nz(t.getTitle()))).append("\"")
-                    .append(" artist=\"").append(sanitizeUntrusted(nz(t.getArtist()))).append("\"\n");
+                    .append(" artist=\"").append(sanitizeUntrusted(nz(t.getArtist()))).append("\"");
+                MusicMetadata hint = lookupBaseCredit(t, localHints);
+                String hintText = formatLocalHintSummary(hint);
+                if (!hintText.isEmpty()) {
+                    userPrompt.append(" unverified_local_hints={").append(sanitizeUntrusted(hintText)).append("}");
+                }
+                userPrompt.append('\n');
+            }
+            if (localHints != null && !localHints.isEmpty()) {
+                userPrompt.append("NOTE: unverified_local_hints come from local audio file tags as search/spelling clues ONLY. NEVER output a hint name unless it is explicitly confirmed by the supplied web pages or snippets with a verbatim quote and URL.\n");
             }
         }
 
@@ -502,6 +522,18 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             Set<String> triedQueries,
             Set<String> visitedCanonUrls,
             boolean applyProbable) {
+        return buildCompressedStateJson(candidate, targetTracks, baseCredits, Map.of(),
+            triedQueries, visitedCanonUrls, applyProbable);
+    }
+
+    String buildCompressedStateJson(
+            ReviewItem.OnlineCandidate candidate,
+            List<ReviewItem.OnlineTrack> targetTracks,
+            Map<String, MusicMetadata> baseCredits,
+            Map<String, MusicMetadata> localHints,
+            Set<String> triedQueries,
+            Set<String> visitedCanonUrls,
+            boolean applyProbable) {
         JsonObject root = new JsonObject();
         root.addProperty("album", nz(candidate.getTitle()));
         root.addProperty("artist", firstNonBlank(candidate.getAlbumArtist(), candidate.getArtist()));
@@ -511,6 +543,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
         for (int i = 0; i < targetTracks.size(); i++) {
             ReviewItem.OnlineTrack t = targetTracks.get(i);
             MusicMetadata base = lookupBaseCredit(t, baseCredits);
+            MusicMetadata hint = lookupBaseCredit(t, localHints);
             ReviewItem.TrackCreditDetail d = t.getCreditDetail();
             String vt = d != null && d.getVersionType() != null ? d.getVersionType() : "original";
             JsonObject to = new JsonObject();
@@ -525,6 +558,10 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             appendRoleState(confirmed, missing, "arrangers", t, d == null ? null : d.getArrangers(), base, vt, applyProbable);
             to.add("current_credits", confirmed);
             to.add("missing_roles", missing);
+            JsonObject hintObj = buildLocalHintJson(hint);
+            if (hintObj != null) {
+                to.add("unverified_local_hints", hintObj);
+            }
             trackArr.add(to);
         }
         root.add("tracks", trackArr);
@@ -578,7 +615,10 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
         }
     }
 
-    private List<String> buildStage1Queries(ReviewItem.OnlineCandidate candidate, List<ReviewItem.OnlineTrack> tracks) {
+    private List<String> buildStage1Queries(ReviewItem.OnlineCandidate candidate,
+                                            List<ReviewItem.OnlineTrack> tracks,
+                                            Map<String, MusicMetadata> baseCredits,
+                                            Map<String, MusicMetadata> localHints) {
         String artist = firstNonBlank(candidate.getAlbumArtist(), candidate.getArtist());
         String album = firstNonBlank(candidate.getTitle(), "");
         String year = extractYear(candidate.getReleaseDate());
@@ -607,7 +647,107 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
                 queries.add((artist + " " + quoteIfSpaced(album) + " tracklist credits").trim());
             }
         }
+        // 当存在本地幕后人员线索且首轮查询较精简时，附加 1 条线索验证查询以提高权威出处命中率（仅选实际缺失角色的线索）
+        String hintCreator = firstLocalHintCreator(tracks, baseCredits, localHints);
+        if (hintCreator != null && queries.size() < 3) {
+            String focusTitle = tracks.size() == 1 ? firstNonBlank(tracks.get(0).getTitle(), album) : album;
+            String hintQuery = preferJp
+                ? (artist + " " + quoteIfSpaced(focusTitle) + " " + quoteIfSpaced(hintCreator) + " 作詞 作曲 編曲").trim()
+                : (artist + " " + quoteIfSpaced(focusTitle) + " " + quoteIfSpaced(hintCreator) + " credits").trim();
+            if (!hintQuery.isEmpty() && !queries.contains(hintQuery)) {
+                queries.add(hintQuery);
+            }
+        }
         return queries;
+    }
+
+    private static String firstLocalHintCreator(List<ReviewItem.OnlineTrack> tracks,
+                                                Map<String, MusicMetadata> baseCredits,
+                                                Map<String, MusicMetadata> localHints) {
+        if (tracks == null || localHints == null || localHints.isEmpty()) return null;
+        for (ReviewItem.OnlineTrack t : tracks) {
+            MusicMetadata h = lookupBaseCredit(t, localHints);
+            if (h == null) continue;
+            MusicMetadata base = lookupBaseCredit(t, baseCredits);
+            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), null);
+            if (!hasRoleInMetadata(base, "composers")) {
+                String name = firstNonEmptyName(h.getComposers(), h.getComposer());
+                if (name != null) return name;
+            }
+            if (!hasRoleInMetadata(base, "arrangers")) {
+                String name = firstNonEmptyName(h.getArrangers(), h.getArranger());
+                if (name != null) return name;
+            }
+            if (!inst && !hasRoleInMetadata(base, "lyricists")) {
+                String name = firstNonEmptyName(h.getLyricists(), h.getLyricist());
+                if (name != null) return name;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasRoleInMetadata(MusicMetadata md, String role) {
+        if (md == null) return false;
+        return switch (role) {
+            case "composers" -> firstNonEmptyName(md.getComposers(), md.getComposer()) != null;
+            case "lyricists" -> firstNonEmptyName(md.getLyricists(), md.getLyricist()) != null;
+            case "arrangers" -> firstNonEmptyName(md.getArrangers(), md.getArranger()) != null;
+            default -> false;
+        };
+    }
+
+    private static String firstNonEmptyName(List<String> list, String single) {
+        if (list != null) {
+            for (String s : list) {
+                if (!isBlank(s)) return s.trim();
+            }
+        }
+        return isBlank(single) ? null : single.trim();
+    }
+
+    private static String formatLocalHintSummary(MusicMetadata hint) {
+        if (hint == null) return "";
+        List<String> parts = new ArrayList<>(3);
+        String c = joinHintNames(hint.getComposers(), hint.getComposer());
+        String l = joinHintNames(hint.getLyricists(), hint.getLyricist());
+        String a = joinHintNames(hint.getArrangers(), hint.getArranger());
+        if (!c.isEmpty()) parts.add("composers=" + c);
+        if (!l.isEmpty()) parts.add("lyricists=" + l);
+        if (!a.isEmpty()) parts.add("arrangers=" + a);
+        return String.join("; ", parts);
+    }
+
+    private static JsonObject buildLocalHintJson(MusicMetadata hint) {
+        if (hint == null) return null;
+        JsonObject obj = new JsonObject();
+        addHintArray(obj, "composers", hint.getComposers(), hint.getComposer());
+        addHintArray(obj, "lyricists", hint.getLyricists(), hint.getLyricist());
+        addHintArray(obj, "arrangers", hint.getArrangers(), hint.getArranger());
+        return obj.size() > 0 ? obj : null;
+    }
+
+    private static void addHintArray(JsonObject obj, String key, List<String> list, String single) {
+        List<String> names = collectHintNames(list, single);
+        if (names.isEmpty()) return;
+        JsonArray arr = new JsonArray();
+        names.forEach(arr::add);
+        obj.add(key, arr);
+    }
+
+    private static List<String> collectHintNames(List<String> list, String single) {
+        List<String> out = new ArrayList<>();
+        if (list != null && !list.isEmpty()) {
+            for (String s : list) {
+                if (!isBlank(s)) out.add(s.trim());
+            }
+        } else if (!isBlank(single)) {
+            out.add(single.trim());
+        }
+        return out;
+    }
+
+    private static String joinHintNames(List<String> list, String single) {
+        return String.join(", ", collectHintNames(list, single));
     }
 
     private List<PlannedQuery> parsePlannedQueries(String text, Set<String> triedQueries) {

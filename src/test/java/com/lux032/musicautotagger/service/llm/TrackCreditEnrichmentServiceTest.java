@@ -322,4 +322,71 @@ class TrackCreditEnrichmentServiceTest {
         ambiguous.addProperty("title", "VAMPY");
         assertNull(TrackCreditEnrichmentService.matchExtractedTrack(ambiguous, tracks));
     }
+
+    @Test
+    void localCreditHintsTriggerSearchAndCannotBypassEvidenceVerifier() throws Exception {
+        MusicConfig cfg = newConfig();
+        cfg.setOnlineCreditsMaxFollowUpRounds(0);
+        String officialUrl = "https://himehina.jp/discography/vampy";
+        String officialCanon = WebSearchClient.canonicalizeUrl(officialUrl);
+        // 网页正文仅有作曲 Soma Genda，不包含本地线索编曲 GhostArranger
+        String pageText = "VAMPY 作曲：Soma Genda";
+
+        List<String> queriesSeen = new ArrayList<>();
+        TavilyWebSearchClient stubTavily = new TavilyWebSearchClient(cfg, new LlmClient(cfg)) {
+            @Override
+            public List<Citation> searchRaw(String query, String searchDepth, int maxResults, List<String> includeDomains) {
+                queriesSeen.add(query);
+                return List.of(Citation.of(officialUrl, "VAMPY", "作曲：Soma Genda"));
+            }
+        };
+        WebPageFetcher stubFetcher = new WebPageFetcher(cfg, stubTavily) {
+            @Override
+            public Map<String, FetchedPage> fetchBatch(List<String> rawUrls, String artistHint, boolean allowExtract) {
+                return Map.of(officialCanon, new FetchedPage(
+                    officialUrl, officialCanon, "artist_official", true, "direct_http", "ok", pageText, pageText));
+            }
+        };
+        List<String> extractPrompts = new ArrayList<>();
+        LlmClient stubLlm = new LlmClient(cfg) {
+            @Override public boolean isConfigured() { return true; }
+            @Override
+            public LlmResponse complete(String systemPrompt, String userPrompt, int maxTokens) {
+                extractPrompts.add(userPrompt);
+                // 模拟模型试图照搬本地线索 GhostArranger 并硬塞一个假引文
+                return new LlmResponse("""
+                    {"tracks":[
+                      {"index":1,"title":"VAMPY","version_type":"original","credit_detail":{
+                        "composers":{"names":["Soma Genda"],"status":"verified","evidence":[{"url":"https://himehina.jp/discography/vampy","source_type":"artist_official","quote":"作曲：Soma Genda","version_match":"exact_version"}]},
+                        "arrangers":{"names":["GhostArranger"],"status":"verified","evidence":[{"url":"https://himehina.jp/discography/vampy","source_type":"artist_official","quote":"編曲：GhostArranger","version_match":"exact_version"}]}
+                      }}
+                    ]}
+                    """, "stub", "stub");
+            }
+        };
+
+        ReviewItem.OnlineCandidate cand = vampyCandidate();
+        String t1Path = cand.getTracks().get(0).getMatchedFilePath();
+        com.lux032.musicautotagger.model.MusicMetadata localHint = new com.lux032.musicautotagger.model.MusicMetadata();
+        localHint.setComposer("Soma Genda");
+        localHint.setArranger("GhostArranger");
+
+        TrackCreditEnrichmentService svc = new TrackCreditEnrichmentService(cfg, stubTavily, stubLlm, stubFetcher);
+        try {
+            // baseCredits 为空（模拟 MB 远端缺），本地标签仅通过 localHints 传入
+            TrackCreditEnrichmentService.EnrichmentSummary summary =
+                svc.enrich(cand, Map.of(), Map.of(t1Path, localHint), null);
+            assertTrue(summary.searchCalls() >= 1, "本地线索绝不能导致跳过联网检索");
+            assertTrue(extractPrompts.get(0).contains("unverified_local_hints"), "提取提示必须显式传递本地线索");
+            // 网页里真正存在的 Soma Genda 通过核验
+            assertEquals(ReviewItem.CreditStatus.VERIFIED,
+                cand.getTracks().get(0).getCreditDetail().getComposers().getStatus());
+            // 网页里不存在的本地线索 GhostArranger 必须被确定性核验器降级为 NOT_FOUND
+            assertEquals(ReviewItem.CreditStatus.NOT_FOUND,
+                cand.getTracks().get(0).getCreditDetail().getArrangers().getStatus());
+            assertTrue(cand.getTracks().get(0).getArrangers().isEmpty());
+        } finally {
+            stubFetcher.close();
+        }
+    }
 }
