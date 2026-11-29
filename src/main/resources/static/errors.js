@@ -60,6 +60,7 @@
         'missing.id': 'covers.err.missing.id',
         // 处理记录页
         'records.no.target': 'records.error.no.target',
+        'operation.interrupted': 'records.error.interrupted',
         // 初始化引导
         'setup.required': 'setup.error.required',
         'setup.monitor.directory.missing': 'setup.error.monitor.missing',

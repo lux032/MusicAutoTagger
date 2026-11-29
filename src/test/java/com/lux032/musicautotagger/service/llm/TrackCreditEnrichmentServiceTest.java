@@ -389,4 +389,82 @@ class TrackCreditEnrichmentServiceTest {
             stubFetcher.close();
         }
     }
+
+    @Test
+    void stage1AutoRetriesOnceOnTruncatedJsonAndScalesMaxTokensForLargeAlbum() throws Exception {
+        MusicConfig cfg = newConfig();
+        cfg.setOnlineCreditsMaxFollowUpRounds(0);
+        String officialUrl = "https://himehina.jp/discography/album13";
+        String officialCanon = WebSearchClient.canonicalizeUrl(officialUrl);
+        String pageText = "Track 1 作詞：HIME TANAKA 作曲：Naozumi Mabuchi 編曲：Naozumi Mabuchi";
+
+        TavilyWebSearchClient stubTavily = new TavilyWebSearchClient(cfg, new LlmClient(cfg)) {
+            @Override
+            public List<Citation> searchRaw(String query, String searchDepth, int maxResults, List<String> includeDomains) {
+                return List.of(Citation.of(officialUrl, "Album 13", pageText));
+            }
+        };
+        WebPageFetcher stubFetcher = new WebPageFetcher(cfg, stubTavily) {
+            @Override
+            public Map<String, FetchedPage> fetchBatch(List<String> rawUrls, String artistHint, boolean allowExtract) {
+                return Map.of(officialCanon, new FetchedPage(
+                    officialUrl, officialCanon, "artist_official", true, "direct_http", "ok", pageText, pageText));
+            }
+        };
+
+        AtomicInteger calls = new AtomicInteger();
+        List<Integer> observedMaxTokens = new ArrayList<>();
+        LlmClient stubLlm = new LlmClient(cfg) {
+            @Override public boolean isConfigured() { return true; }
+            @Override
+            public LlmResponse complete(String systemPrompt, String userPrompt, int maxTokens) {
+                observedMaxTokens.add(maxTokens);
+                int n = calls.incrementAndGet();
+                if (n == 1) {
+                    // 模拟首轮输出被截断（无合法 JSON）
+                    return new LlmResponse("{\"tracks\":[{\"index\":1,\"title\":\"Track 1\"", "stub", "stub");
+                }
+                return new LlmResponse("""
+                    {"tracks":[
+                      {"index":1,"title":"Track 1","version_type":"original","credit_detail":{
+                        "lyricists":{"names":["HIME TANAKA"],"status":"verified","evidence":[{"url":"https://himehina.jp/discography/album13","source_type":"artist_official","quote":"作詞：HIME TANAKA","version_match":"exact_version"}]},
+                        "composers":{"names":["Naozumi Mabuchi"],"status":"verified","evidence":[{"url":"https://himehina.jp/discography/album13","source_type":"artist_official","quote":"作曲：Naozumi Mabuchi","version_match":"exact_version"}]},
+                        "arrangers":{"names":["Naozumi Mabuchi"],"status":"verified","evidence":[{"url":"https://himehina.jp/discography/album13","source_type":"artist_official","quote":"編曲：Naozumi Mabuchi","version_match":"exact_version"}]}
+                      }}
+                    ]}
+                    """, "stub", "stub");
+            }
+        };
+
+        // 构造 13 首曲目专辑，验证 maxTokens 动态扩容 > 4096（上限 8192）
+        ReviewItem.OnlineCandidate cand = new ReviewItem.OnlineCandidate();
+        cand.setTitle("相対二等心");
+        cand.setArtist("HIMEHINA");
+        cand.setAlbumArtist("HIMEHINA");
+        List<ReviewItem.OnlineTrack> tracks = new ArrayList<>();
+        for (int i = 1; i <= 13; i++) {
+            ReviewItem.OnlineTrack t = new ReviewItem.OnlineTrack();
+            t.setDiscNo(1);
+            t.setTrackNo(i);
+            t.setTitle("Track " + i);
+            t.setArtist("HIMEHINA");
+            t.setMatchedFilePath("/music/" + i + ".flac");
+            t.setMatchConfidence(0.95);
+            tracks.add(t);
+        }
+        cand.setTracks(tracks);
+
+        TrackCreditEnrichmentService svc = new TrackCreditEnrichmentService(cfg, stubTavily, stubLlm, stubFetcher);
+        try {
+            svc.enrich(cand, null);
+            assertEquals(2, calls.get(), "Stage 1 non-JSON/truncated response must automatically retry once");
+            assertTrue(observedMaxTokens.get(0) > 4096 && observedMaxTokens.get(0) <= 8192,
+                "13-track extraction maxTokens should scale above 4096, got " + observedMaxTokens.get(0));
+            assertEquals(List.of("Naozumi Mabuchi"), cand.getTracks().get(0).getComposers());
+            assertEquals(ReviewItem.CreditStatus.VERIFIED,
+                cand.getTracks().get(0).getCreditDetail().getComposers().getStatus());
+        } finally {
+            stubFetcher.close();
+        }
+    }
 }

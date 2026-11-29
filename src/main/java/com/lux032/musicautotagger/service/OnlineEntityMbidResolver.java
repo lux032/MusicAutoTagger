@@ -643,21 +643,31 @@ public class OnlineEntityMbidResolver {
         if (artist == null || variantKeys == null || variantKeys.isEmpty()) {
             return 0;
         }
+        Set<String> expandedVariantKeys = new LinkedHashSet<>();
+        for (String vk : variantKeys) {
+            expandedVariantKeys.addAll(expandComparablePersonKeys(vk));
+        }
         Set<String> matched = new LinkedHashSet<>();
-        String nameKey = MusicBrainzArtistCache.normalizePersonKey(artist.name());
-        if (variantKeys.contains(nameKey)) {
-            matched.add(nameKey);
+        for (String k : expandComparablePersonKeys(artist.name())) {
+            if (expandedVariantKeys.contains(k)) {
+                matched.add(k);
+                break;
+            }
         }
         if (artist.sortName() != null) {
-            String sortKey = MusicBrainzArtistCache.normalizePersonKey(artist.sortName());
-            if (variantKeys.contains(sortKey)) {
-                matched.add(sortKey);
+            for (String k : expandComparablePersonKeys(artist.sortName())) {
+                if (expandedVariantKeys.contains(k)) {
+                    matched.add(k);
+                    break;
+                }
             }
         }
         for (String alias : artist.aliases()) {
-            String aliasKey = MusicBrainzArtistCache.normalizePersonKey(alias);
-            if (variantKeys.contains(aliasKey)) {
-                matched.add(aliasKey);
+            for (String k : expandComparablePersonKeys(alias)) {
+                if (expandedVariantKeys.contains(k)) {
+                    matched.add(k);
+                    break;
+                }
             }
         }
         return matched.size();
@@ -917,15 +927,106 @@ public class OnlineEntityMbidResolver {
         if (artist == null || normalizedTargetKey == null || normalizedTargetKey.isEmpty()) {
             return false;
         }
-        if (MusicBrainzArtistCache.normalizePersonKey(artist.name()).equals(normalizedTargetKey)) {
+        Set<String> targetKeys = expandComparablePersonKeys(normalizedTargetKey);
+        if (matchesAnyComparableKey(artist.name(), targetKeys)) {
+            return true;
+        }
+        if (artist.sortName() != null && matchesAnyComparableKey(artist.sortName(), targetKeys)) {
             return true;
         }
         for (String alias : artist.aliases()) {
-            if (MusicBrainzArtistCache.normalizePersonKey(alias).equals(normalizedTargetKey)) {
+            if (matchesAnyComparableKey(alias, targetKeys)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean matchesAnyComparableKey(String candidateName, Set<String> targetKeys) {
+        if (candidateName == null || candidateName.isBlank() || targetKeys.isEmpty()) {
+            return false;
+        }
+        for (String ck : expandComparablePersonKeys(candidateName)) {
+            if (targetKeys.contains(ck)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 生成用于严格人名匹配的等价键集合：
+     * 1) 原始规范键；
+     * 2) 仅对拉丁字母折叠变音/长音符（如 Ōhashi, Shūhei -> ohashi, shuhei，绝不破坏日文假名浊音）；
+     * 3) 拉丁双词姓/名互换及 MusicBrainz sort-name "Family, Given" 双向等价形式（如 "Mabuchi, Naozumi" <-> "naozumi mabuchi" / "mabuchi naozumi"）。
+     */
+    static Set<String> expandComparablePersonKeys(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return Set.of();
+        }
+        Set<String> keys = new LinkedHashSet<>();
+        String base = MusicBrainzArtistCache.normalizePersonKey(rawName);
+        if (!base.isEmpty()) {
+            keys.add(base);
+        }
+        String folded = foldLatinDiacriticsOnly(base);
+        if (!folded.isEmpty()) {
+            keys.add(folded);
+        }
+        // 处理 "Family, Given"（MusicBrainz sort-name 常见格式）
+        int commaIdx = folded.indexOf(',');
+        if (commaIdx > 0 && folded.indexOf(',', commaIdx + 1) < 0) {
+            String left = folded.substring(0, commaIdx).trim();
+            String right = folded.substring(commaIdx + 1).trim();
+            if (isPureLatinNameToken(left) && isPureLatinNameToken(right)) {
+                keys.add(right + " " + left);
+                keys.add(left + " " + right);
+            }
+        } else {
+            // 处理 "Given Family" / "Family Given" 双词拉丁/罗马音姓名
+            String[] parts = folded.split(" ");
+            if (parts.length == 2 && isPureLatinNameToken(parts[0]) && isPureLatinNameToken(parts[1])) {
+                keys.add(parts[1] + " " + parts[0]);
+                keys.add(parts[1] + ", " + parts[0]);
+                keys.add(parts[0] + ", " + parts[1]);
+            }
+        }
+        return keys;
+    }
+
+    private static boolean isPureLatinNameToken(String token) {
+        if (token == null || token.length() < 2) return false;
+        for (int i = 0; i < token.length(); i++) {
+            char ch = token.charAt(i);
+            if (!((ch >= 'a' && ch <= 'z') || ch == '-' || ch == '\'')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String foldLatinDiacriticsOnly(String normalizedLower) {
+        if (normalizedLower == null || normalizedLower.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(normalizedLower.length());
+        for (int i = 0; i < normalizedLower.length(); ) {
+            int cp = normalizedLower.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.LATIN && cp >= 128) {
+                String nfd = java.text.Normalizer.normalize(new String(Character.toChars(cp)), java.text.Normalizer.Form.NFD);
+                for (int j = 0; j < nfd.length(); j++) {
+                    char c = nfd.charAt(j);
+                    if (Character.getType(c) != Character.NON_SPACING_MARK) {
+                        out.append(c);
+                    }
+                }
+            } else {
+                out.appendCodePoint(cp);
+            }
+            i += charCount;
+        }
+        return out.toString();
     }
 
     @SafeVarargs

@@ -268,4 +268,62 @@ class MusicBrainzClientArtistSearchTest {
         assertEquals(1, multiRes.size());
         assertEquals("74b4d464-7b7c-48c4-b96d-c5adf7f8e1c9", multiRes.get(0).mbid());
     }
+
+    @Test
+    void searchArtistsIncludesSortNameSwapForRomajiAndReleaseCacheInvalidatesCleanly() throws Exception {
+        String mabuchiMbid = "ab861222-b459-4faa-a118-24c4e43532f1";
+        String mabuchiJson = """
+            {
+              "artists": [{
+                "id": "%s",
+                "score": 100,
+                "type": "Person",
+                "name": "馬渕直純",
+                "sort-name": "Mabuchi, Naozumi",
+                "country": "JP"
+              }]
+            }
+            """.formatted(mabuchiMbid);
+
+        StubMusicBrainzClient client = new StubMusicBrainzClient(newConfig(), null, url -> {
+            if (url.contains("/release/")) {
+                return """
+                    {
+                      "id": "3a0de701-4829-45f7-86a4-0984254df70b",
+                      "title": "Luster piece",
+                      "media": []
+                    }
+                    """;
+            }
+            return mabuchiJson;
+        }, false);
+
+        List<MusicBrainzClient.ArtistMatch> res = client.searchArtists("Naozumi Mabuchi", 8);
+        assertEquals(1, res.size());
+        assertEquals("Mabuchi, Naozumi", res.get(0).sortName());
+        String decodedQuery = java.net.URLDecoder.decode(client.requestedUrls.get(0), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(decodedQuery.contains("sortname:\"Mabuchi, Naozumi\""), "Expected swapped sortname in query: " + decodedQuery);
+        assertTrue(decodedQuery.contains("sortname:\"Naozumi, Mabuchi\""), "Expected direct sortname in query: " + decodedQuery);
+        assertTrue(decodedQuery.contains("alias:\"Mabuchi Naozumi\""), "Expected reversed alias in query: " + decodedQuery);
+
+        // Comma-formatted romaji also generates reversed alias
+        client.searchArtists("Mabuchi, Naozumi", 8);
+        String decodedComma = java.net.URLDecoder.decode(client.requestedUrls.get(1), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(decodedComma.contains("alias:\"Naozumi Mabuchi\""), "Expected un-comma'd alias in query: " + decodedComma);
+
+        // fullReleaseCache caches getFullReleaseById hits and re-fetches immediately after invalidateReleaseCache / clearReleaseCache
+        String relId = "3a0de701-4829-45f7-86a4-0984254df70b";
+        int beforeRelease = client.requestedUrls.size();
+        assertNotNull(client.getFullReleaseById(relId));
+        assertNotNull(client.getFullReleaseById(relId));
+        assertEquals(beforeRelease + 1, client.requestedUrls.size(), "Second call within TTL should hit fullReleaseCache");
+
+        client.invalidateReleaseCache(relId);
+        assertNotNull(client.getFullReleaseById(relId));
+        assertEquals(beforeRelease + 2, client.requestedUrls.size(), "Invalidated release must re-fetch from MB");
+
+        client.clearReleaseCache();
+        assertNotNull(client.getFullReleaseById(relId));
+        assertEquals(beforeRelease + 3, client.requestedUrls.size(), "Cleared cache must re-fetch from MB");
+    }
 }

@@ -447,6 +447,9 @@ public class MetadataUtils {
             target.setMbMissingCredits(
                 MbMissingCreditsEvaluator.applyInstrumentalExemption(from.getMbMissingCredits(), target.getTitle()));
         }
+        if (target.getAcoustIdMissing() == null && from.getAcoustIdMissing() != null) {
+            target.setAcoustIdMissing(from.getAcoustIdMissing());
+        }
         return target;
     }
 
@@ -481,6 +484,9 @@ public class MetadataUtils {
         if (target.getMbMissingCredits() == null && from.getMbMissingCredits() != null) {
             target.setMbMissingCredits(
                 MbMissingCreditsEvaluator.applyInstrumentalExemption(from.getMbMissingCredits(), target.getTitle()));
+        }
+        if (target.getAcoustIdMissing() == null && from.getAcoustIdMissing() != null) {
+            target.setAcoustIdMissing(from.getAcoustIdMissing());
         }
         return target;
     }

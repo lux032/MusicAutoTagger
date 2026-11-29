@@ -1829,12 +1829,29 @@ public class RecoveryService implements AutoCloseable {
                                            String releaseGroupId,
                                            String mbReleaseId,
                                            String mbMissingCredits) {
+        recordRecoveredArchiveFile(isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin, finalOutputFile,
+            recordingId, artist, title, album, releaseGroupId, mbReleaseId, mbMissingCredits, null);
+    }
+
+    public void recordRecoveredArchiveFile(File isolatedFile,
+                                           File fallbackIsolatedFile,
+                                           SourceType sourceType,
+                                           Path preResolvedOrigin,
+                                           File finalOutputFile,
+                                           String recordingId,
+                                           String artist,
+                                           String title,
+                                           String album,
+                                           String releaseGroupId,
+                                           String mbReleaseId,
+                                           String mbMissingCredits,
+                                           Boolean acoustIdMissing) {
         if (processedLogger == null || finalOutputFile == null) {
             return;
         }
         ProcessedFileLogger.RecordMigration migration = buildRecoveryRecordMigration(
             isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin, finalOutputFile,
-            recordingId, artist, title, album, releaseGroupId, mbReleaseId, mbMissingCredits);
+            recordingId, artist, title, album, releaseGroupId, mbReleaseId, mbMissingCredits, acoustIdMissing);
         if (!processedLogger.applyRecordMigrationsAtomically(List.of(migration))) {
             throw new IllegalStateException("Failed to persist recovered archive record for " + finalOutputFile);
         }
@@ -1851,7 +1868,7 @@ public class RecoveryService implements AutoCloseable {
                                                                              String album,
                                                                              String releaseGroupId) {
         return buildRecoveryRecordMigration(isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin,
-            finalOutputFile, recordingId, artist, title, album, releaseGroupId, null, null);
+            finalOutputFile, recordingId, artist, title, album, releaseGroupId, null, null, null);
     }
 
     private ProcessedFileLogger.RecordMigration buildRecoveryRecordMigration(File isolatedFile,
@@ -1866,6 +1883,23 @@ public class RecoveryService implements AutoCloseable {
                                                                              String releaseGroupId,
                                                                              String mbReleaseId,
                                                                              String mbMissingCredits) {
+        return buildRecoveryRecordMigration(isolatedFile, fallbackIsolatedFile, sourceType, preResolvedOrigin,
+            finalOutputFile, recordingId, artist, title, album, releaseGroupId, mbReleaseId, mbMissingCredits, null);
+    }
+
+    private ProcessedFileLogger.RecordMigration buildRecoveryRecordMigration(File isolatedFile,
+                                                                             File fallbackIsolatedFile,
+                                                                             SourceType sourceType,
+                                                                             Path preResolvedOrigin,
+                                                                             File finalOutputFile,
+                                                                             String recordingId,
+                                                                             String artist,
+                                                                             String title,
+                                                                             String album,
+                                                                             String releaseGroupId,
+                                                                             String mbReleaseId,
+                                                                             String mbMissingCredits,
+                                                                             Boolean acoustIdMissing) {
         Path origin = preResolvedOrigin != null
             ? preResolvedOrigin
             : resolveOriginForRecovery(isolatedFile, fallbackIsolatedFile, sourceType).orElse(null);
@@ -1917,7 +1951,7 @@ public class RecoveryService implements AutoCloseable {
         return new ProcessedFileLogger.RecordMigration(
             upsertFile, recordingId, artist, title, album, releaseGroupId,
             finalTargetPath, null, unconditionalDeletes, failedOnlyDeletes,
-            mbReleaseId, mbMissingCredits);
+            mbReleaseId, mbMissingCredits, acoustIdMissing);
     }
 
     private void collectOriginDeleteCandidates(Path origin, Set<String> out) {
@@ -3614,7 +3648,7 @@ public class RecoveryService implements AutoCloseable {
             migrations.add(buildRecoveryRecordMigration(
                 source, fallbackIsolated, sourceType, null, finalTarget,
                 rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId,
-                rec.mbReleaseId, rec.mbMissingCredits));
+                rec.mbReleaseId, rec.mbMissingCredits, rec.acoustIdMissing));
         }
         if (!migrations.isEmpty() && !processedLogger.applyRecordMigrationsAtomically(migrations)) {
             throw new IOException("recovery.record.persist.failed");
@@ -3645,7 +3679,7 @@ public class RecoveryService implements AutoCloseable {
             processedLogger.removeProcessedRecord(source);
             processedLogger.markFileAsProcessed(finalTarget, rec.recordingId,
                 rec.artist, rec.title, rec.album, rec.releaseGroupId, finalTarget.getAbsolutePath(),
-                rec.mbReleaseId, rec.mbMissingCredits);
+                rec.mbReleaseId, rec.mbMissingCredits, rec.acoustIdMissing);
         }
     }
 

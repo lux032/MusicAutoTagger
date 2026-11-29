@@ -24,6 +24,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -54,6 +55,10 @@ public class ProcessedRecordService {
         new java.util.concurrent.ConcurrentHashMap<>();
     private RecoveryService recoveryService;
     private ReviewQueueService reviewQueueService;
+    private MusicBrainzClient musicBrainzClient;
+    private AudioFingerprintService fingerprintService;
+    private TagWriterService tagWriter;
+    private final Set<String> acoustIdSubmitInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** 按 (mbReleaseId, archivedDirHint) 查找同 Release 活跃幕后人员补录卡片 ID（可选）。 */
     private java.util.function.BiFunction<String, String, String> activeCreditsContributionLookup;
 
@@ -87,6 +92,34 @@ public class ProcessedRecordService {
 
     public void setActiveCreditsContributionLookup(java.util.function.BiFunction<String, String, String> lookup) {
         this.activeCreditsContributionLookup = lookup;
+    }
+
+    public void setMusicBrainzClient(MusicBrainzClient musicBrainzClient) {
+        this.musicBrainzClient = musicBrainzClient;
+    }
+
+    public void setFingerprintService(AudioFingerprintService fingerprintService) {
+        this.fingerprintService = fingerprintService;
+    }
+
+    public void setTagWriter(TagWriterService tagWriter) {
+        this.tagWriter = tagWriter;
+    }
+
+    public boolean isAcoustIdClientKeySet() {
+        if (config == null) return false;
+        String key = config.getAcoustIdApiKey();
+        return key != null && !key.isBlank() && !"YOUR_API_KEY_HERE".equalsIgnoreCase(key.trim());
+    }
+
+    public boolean isAcoustIdUserKeySet() {
+        if (config == null) return false;
+        String key = config.getAcoustIdUserApiKey();
+        return key != null && !key.isBlank();
+    }
+
+    public boolean isAcoustIdReady() {
+        return fingerprintService != null && isAcoustIdClientKeySet() && isAcoustIdUserKeySet();
     }
 
     /** 分页查询，并为当前页补充文件是否存在等信息。 */
@@ -409,6 +442,8 @@ public class ProcessedRecordService {
     /** 删除记录、清缓存并统一触发普通识别（识别失败按标准流程进失败记录由用户决定后续）。 */
     public Map<String, Object> reidentify(List<ProcessedRecord> targets) {
         Path monitorRoot = monitorRoot();
+        // 手动重新识别前主动失效 MusicBrainz Release 内存缓存，保证向 MB 实时拉取最新曲目与幕后关系
+        invalidateMbReleaseCacheForRecords(targets);
 
         List<ProcessedRecord> monitorTargets = new ArrayList<>();
         List<File> monitorFiles = new ArrayList<>();
@@ -488,6 +523,147 @@ public class ProcessedRecordService {
         result.put("notQueued", Math.max(0, targets.size() - totalQueued));
         result.put("monitoringPaused", isMonitoringPaused());
         return result;
+    }
+
+    private void invalidateMbReleaseCacheForRecords(List<ProcessedRecord> targets) {
+        if (musicBrainzClient == null || targets == null || targets.isEmpty()) {
+            return;
+        }
+        boolean anyMissingReleaseId = false;
+        Set<String> releaseIds = new LinkedHashSet<>();
+        for (ProcessedRecord r : targets) {
+            if (r == null) continue;
+            String valid = MusicBrainzArtistCache.normalizeValidMbid(r.mbReleaseId);
+            if (valid != null) {
+                releaseIds.add(valid);
+            } else {
+                anyMissingReleaseId = true;
+            }
+        }
+        if (anyMissingReleaseId) {
+            musicBrainzClient.clearReleaseCache();
+        } else {
+            for (String relId : releaseIds) {
+                musicBrainzClient.invalidateReleaseCache(relId);
+            }
+        }
+    }
+
+    /**
+     * 人工确认提交所选成功记录的 Chromaprint 音频声纹到 AcoustID，并将已提交记录的 {@code acoustid_missing} 清为 {@code false}。
+     * 仅对位于输出根目录真实路径内且落盘标签 Recording MBID 一致的音频文件执行计算与提交，防止误传污染公共声纹库。
+     */
+    public Map<String, Object> submitAcoustIdFingerprints(List<ProcessedRecord> targets)
+            throws IOException, InterruptedException {
+        if (!isAcoustIdClientKeySet()) {
+            throw new MusicBrainzReleaseBackfillService.BackfillException(400, "acoustid.client.key.missing",
+                "尚未配置 AcoustID API Key（acoustid.apiKey）");
+        }
+        if (!isAcoustIdUserKeySet()) {
+            throw new MusicBrainzReleaseBackfillService.BackfillException(400, "acoustid.user.key.missing",
+                "尚未配置个人 AcoustID User API Key（acoustid.userApiKey），请前往设置页填写");
+        }
+        if (fingerprintService == null) {
+            throw new MusicBrainzReleaseBackfillService.BackfillException(503, "acoustid.unavailable",
+                "音频指纹服务不可用");
+        }
+        if (targets == null || targets.isEmpty()) {
+            throw new MusicBrainzReleaseBackfillService.BackfillException(400, "records.no.target",
+                "未选择任何待提交声纹的处理记录");
+        }
+
+        List<String> acquiredKeys = new ArrayList<>();
+        try {
+            List<AudioFingerprintService.AcoustIdSubmissionItem> batch = new ArrayList<>();
+            Map<String, List<ProcessedRecord>> recordsByRecId = new LinkedHashMap<>();
+            int skipped = 0;
+
+            for (ProcessedRecord r : targets) {
+                if (r == null || r.status != ProcessedRecord.Status.SUCCESS || r.filePath == null) {
+                    skipped++;
+                    continue;
+                }
+                if (targets.size() > 1 && Boolean.FALSE.equals(r.acoustIdMissing)) {
+                    skipped++;
+                    continue;
+                }
+                String recMbid = MusicBrainzArtistCache.normalizeValidMbid(r.recordingId);
+                if (recMbid == null) {
+                    skipped++;
+                    continue;
+                }
+                String rawAudio = (r.targetFilePath != null && !r.targetFilePath.isBlank())
+                    ? r.targetFilePath : r.filePath;
+                Optional<Path> verifiedFile = MusicBrainzReleaseBackfillService.resolveRealFileUnderOutputRoot(config, rawAudio);
+                if (verifiedFile.isEmpty()) {
+                    skipped++;
+                    continue;
+                }
+                if (!acoustIdSubmitInFlight.add(r.filePath)) {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(409, "acoustid.submit.already.running",
+                        "所选曲目的 AcoustID 声纹正在提交中，请勿重复操作");
+                }
+                acquiredKeys.add(r.filePath);
+
+                // 校验落盘音频标签内 Recording MBID 与记录一致，防止文件被替换后错提声纹
+                if (tagWriter != null) {
+                    com.lux032.musicautotagger.model.MusicMetadata tags = tagWriter.readTags(verifiedFile.get().toFile());
+                    String diskRec = tags == null ? null : MusicBrainzArtistCache.normalizeValidMbid(tags.getRecordingId());
+                    if (diskRec != null && !recMbid.equals(diskRec)) {
+                        log.warn("跳过提交 AcoustID（本地文件 Recording MBID 已变更）: {}", verifiedFile.get().getFileName());
+                        skipped++;
+                        continue;
+                    }
+                }
+
+                AudioFingerprintService.AudioFingerprint fp = fingerprintService.generateFingerprint(verifiedFile.get().toFile());
+                if (fp == null || fp.getFingerprint() == null || fp.getFingerprint().isBlank() || fp.getDuration() <= 0) {
+                    skipped++;
+                    continue;
+                }
+                batch.add(new AudioFingerprintService.AcoustIdSubmissionItem(fp.getDuration(), fp.getFingerprint(), recMbid));
+                recordsByRecId.computeIfAbsent(recMbid, k -> new ArrayList<>()).add(r);
+            }
+
+            if (batch.isEmpty()) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400, "acoustid.submit.no.valid.tracks",
+                    "没有符合条件的可提交音频（需包含合法 MusicBrainz Recording MBID 且归档文件位于输出目录内）");
+            }
+
+            int[] syncedCount = { 0 };
+            AudioFingerprintService.AcoustIdSubmitResult res = fingerprintService.submitFingerprints(batch, batchRecIds -> {
+                if (batchRecIds == null || batchRecIds.isEmpty()) return;
+                Map<String, Boolean> clearedMap = new LinkedHashMap<>();
+                Map<String, String> expectedRecMap = new LinkedHashMap<>();
+                for (String recId : batchRecIds) {
+                    List<ProcessedRecord> matchedRecs = recordsByRecId.get(recId);
+                    if (matchedRecs == null) continue;
+                    for (ProcessedRecord rec : matchedRecs) {
+                        clearedMap.put(rec.filePath, Boolean.FALSE);
+                        expectedRecMap.put(rec.filePath, recId);
+                    }
+                }
+                if (!clearedMap.isEmpty()) {
+                    try {
+                        syncedCount[0] += logger.updateAcoustIdMissingStrict(clearedMap, expectedRecMap);
+                    } catch (IOException syncEx) {
+                        log.warn("AcoustID 声纹提交后清除 acoustid_missing 标记失败: {}", syncEx.getMessage());
+                    }
+                }
+            });
+
+            LogCollector.addLog("SUCCESS", "已提交 " + res.submittedCount() + " 首音频声纹至 AcoustID");
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("submittedCount", res.submittedCount());
+            out.put("skippedCount", skipped);
+            out.put("syncedRecordCount", syncedCount[0]);
+            out.put("submissionIds", res.submissionIds());
+            return out;
+        } finally {
+            for (String key : acquiredKeys) {
+                acoustIdSubmitInFlight.remove(key);
+            }
+        }
     }
 
     private int submitStagedReidentify(List<ProcessedRecord> records) {
@@ -773,9 +949,11 @@ public class ProcessedRecordService {
 
         List<FolderGroup> base = new ArrayList<>();
         boolean missingOnly = query != null && query.missingMbCreditsOnly;
+        boolean acoustIdMissingOnly = query != null && query.missingAcoustIdOnly;
         for (FolderGroup g : allGroups) {
             if (album != null && !folderHasAlbum(g, album)) continue;
             if (missingOnly && g.summary.mbMissingCreditsCount <= 0) continue;
+            if (acoustIdMissingOnly && g.summary.acoustIdMissingCount <= 0) continue;
             if (lowerKw != null && !folderMatchesKeyword(g, lowerKw)) continue;
             base.add(g);
         }
@@ -849,6 +1027,9 @@ public class ProcessedRecordService {
                             g.missingReleaseFreq.merge(relId, 1, Integer::sum);
                         }
                     }
+                }
+                if (Boolean.TRUE.equals(r.acoustIdMissing)) {
+                    s.acoustIdMissingCount++;
                 }
             } else if (r.status == ProcessedRecord.Status.FAILED) {
                 s.failedCount++;

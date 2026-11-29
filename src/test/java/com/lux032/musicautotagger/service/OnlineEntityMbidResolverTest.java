@@ -488,4 +488,68 @@ class OnlineEntityMbidResolverTest {
         assertTrue(cache.lookupByName("雨良").isUniqueHit(),
             "Canonical MB artist name should be cached when no same-name competitor exists");
     }
+
+    @Test
+    void matchesJapaneseRomajiNameOrderAndMacronSortNamesWithoutCorruptingKana() throws Exception {
+        MusicConfig cfg = newConfig();
+        cfg.setOnlineMbidLlmDisambiguateEnabled(false);
+        cfg.setOnlineMbidMaxLookupsPerAlbum(10);
+        MusicBrainzArtistCache cache = new MusicBrainzArtistCache(null);
+
+        String mbidMabuchi = "ab861222-b459-4faa-a118-24c4e43532f1";
+        String mbidOhashi = "1c9e24c5-74be-46cc-8d35-2ec9b72b5be5";
+        String mbidKanaWrong = "99999999-9999-4999-8999-999999999999";
+
+        MusicBrainzClient mbStub = new MusicBrainzClient(cfg, cache) {
+            @Override
+            public List<ArtistMatch> searchArtists(String queryName, int limit) {
+                if ("Naozumi Mabuchi".equals(queryName)) {
+                    return List.of(new ArtistMatch(mbidMabuchi, "馬渕直純", "Mabuchi, Naozumi", null,
+                        "JP", "Japan", "Person", null, null, 100, List.of(), List.of()));
+                }
+                if ("Shuhei Ohashi".equals(queryName)) {
+                    return List.of(new ArtistMatch(mbidOhashi, "大橋柊平", "Ōhashi, Shūhei", null,
+                        "JP", "Japan", "Person", null, null, 100, List.of(), List.of()));
+                }
+                if ("が".equals(queryName)) {
+                    return List.of(new ArtistMatch(mbidKanaWrong, "か", "ka", null,
+                        "JP", "Japan", "Person", null, null, 100, List.of(), List.of()));
+                }
+                return List.of();
+            }
+        };
+
+        OnlineEntityMbidResolver resolver = new OnlineEntityMbidResolver(cfg, mbStub, cache, null);
+        ReviewItem.OnlineCandidate cand = new ReviewItem.OnlineCandidate();
+        cand.setTitle("Test JP Album");
+        cand.setAlbumArtists(new ArrayList<>(List.of("HIMEHINA")));
+        ReviewItem.OnlineTrack track = new ReviewItem.OnlineTrack();
+        track.setTitle("Track 1");
+        track.setComposers(new ArrayList<>(List.of("Naozumi Mabuchi", "Shuhei Ohashi", "が")));
+        track.setMatchedFilePath("/music/01.flac");
+        track.setMatchConfidence(1.0);
+        cand.setTracks(List.of(track));
+
+        OnlineEntityMbidResolver.ResolutionSummary summary = resolver.resolveForCandidate(cand, Map.of(), Map.of(), null);
+        ReviewItem.EntityMbidResolution mabuchi = summary.resolutions().get(
+            MusicBrainzArtistCache.normalizePersonKey("Naozumi Mabuchi"));
+        assertNotNull(mabuchi);
+        assertEquals(ReviewItem.EntityMbidStatus.RESOLVED, mabuchi.getStatus());
+        assertEquals(ReviewItem.EntityMbidSource.MB_SEARCH_EXACT, mabuchi.getSource());
+        assertEquals(mbidMabuchi, mabuchi.getSelectedMbid());
+
+        ReviewItem.EntityMbidResolution ohashi = summary.resolutions().get(
+            MusicBrainzArtistCache.normalizePersonKey("Shuhei Ohashi"));
+        assertNotNull(ohashi);
+        assertEquals(ReviewItem.EntityMbidStatus.RESOLVED, ohashi.getStatus());
+        assertEquals(ReviewItem.EntityMbidSource.MB_SEARCH_EXACT, ohashi.getSource());
+        assertEquals(mbidOhashi, ohashi.getSelectedMbid());
+
+        // 假名浊点不可被误折叠：查询「が」绝不能自动绑定到「か」
+        ReviewItem.EntityMbidResolution kana = summary.resolutions().get(
+            MusicBrainzArtistCache.normalizePersonKey("が"));
+        assertNotNull(kana);
+        assertNotEquals(ReviewItem.EntityMbidStatus.RESOLVED, kana.getStatus());
+        assertNull(kana.getSelectedMbid());
+    }
 }

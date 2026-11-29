@@ -463,20 +463,61 @@ public class AudioFileProcessorService {
 
                     return ProcessResult.PERMANENT_FAIL; // 识别失败，不重试但记录
                 } else {
-                    // 有锁定的专辑信息（快速扫描成功），使用锁定的专辑信息继续处理
-                    log.info("AcoustID 未关联到详细录音信息，但快速扫描已锁定专辑，继续处理");
+                    // 有锁定的专辑信息（快速扫描成功），尝试直接从已锁定的 MB Release 中匹配曲目（获取 Recording ID、远端幕后人员与缺标判定）
+                    log.info("AcoustID 未关联到详细录音信息，但快速扫描已锁定专辑，尝试从锁定 Release 匹配曲目");
                     LogCollector.addLog("INFO", I18nUtil.getMessage("main.acoustid.no.match.use.quick.scan", audioFile.getName()));
                     LogCollector.addLog("INFO", I18nUtil.getMessage("main.quick.scan.locked.album", lockedAlbumArtist, lockedAlbumTitle));
                     
                     MusicMetadata sourceTagsForFallback = tagWriter.readTags(originalAudioFile);
-                    detailedMetadata = MetadataUtils.createMetadataFromQuickScan(
-                        sourceTagsForFallback,
-                        lockedAlbumTitle,
-                        lockedAlbumArtist,
-                        lockedReleaseGroupId,
-                        lockedReleaseDate,
-                        originalAudioFile.getName()
-                    );
+                    int fallbackDuration = acoustIdResult.getDuration();
+                    if (fallbackDuration <= 0) {
+                        Double precise = TagWriterService.readPreciseDuration(originalAudioFile);
+                        if (precise != null && precise > 0) {
+                            fallbackDuration = (int) Math.round(precise);
+                        }
+                    }
+                    String fallbackTitle = (sourceTagsForFallback != null && sourceTagsForFallback.getTitle() != null
+                        && !sourceTagsForFallback.getTitle().isBlank())
+                        ? sourceTagsForFallback.getTitle().trim()
+                        : stripLeadingTrackNumber(stripExtension(originalAudioFile.getName()));
+
+                    MusicBrainzClient.TrackMatch quickTrackMatch = null;
+                    if (musicBrainzClient != null && fallbackDuration > 0) {
+                        if (lockedReleaseId != null && !lockedReleaseId.isBlank()) {
+                            quickTrackMatch = musicBrainzClient.matchTrackInRelease(
+                                lockedReleaseId, lockedReleaseGroupId, null, fallbackTitle,
+                                fallbackDuration, lockedAlbumTitle, lockedAlbumArtist);
+                        } else if (lockedReleaseGroupId != null && !lockedReleaseGroupId.isBlank()) {
+                            quickTrackMatch = musicBrainzClient.matchTrackInReleaseGroup(
+                                lockedReleaseGroupId, null, fallbackTitle, fallbackDuration,
+                                musicFilesInFolder, musicFilesCountReliable, lockedAlbumTitle, lockedAlbumArtist);
+                        }
+                    }
+
+                    // 严格门禁：仅接受曲名+时长双匹配、精确 Recording 匹配，或单曲专辑的唯一时长匹配，绝不误配多轨同名/同长伴奏
+                    boolean acceptableQuickMatch = quickTrackMatch != null && quickTrackMatch.isFound()
+                        && (quickTrackMatch.getType() == MusicBrainzClient.TrackMatchType.TITLE_AND_DURATION
+                            || quickTrackMatch.getType() == MusicBrainzClient.TrackMatchType.RECORDING_ID
+                            || (quickTrackMatch.getType() == MusicBrainzClient.TrackMatchType.DURATION_ONLY
+                                && musicFilesInFolder <= 1));
+                    if (acceptableQuickMatch) {
+                        detailedMetadata = quickTrackMatch.getMetadata();
+                        if (MusicBrainzArtistCache.normalizeValidMbid(detailedMetadata.getRecordingId()) != null) {
+                            detailedMetadata.setAcoustIdMissing(Boolean.TRUE);
+                        }
+                        log.info("✓ 快速扫描已通过锁定 Release 匹配到 MB 曲目（{}）: {} - {} (Recording: {}, 缺幕后: {})",
+                            quickTrackMatch.getType(), detailedMetadata.getArtist(), detailedMetadata.getTitle(),
+                            detailedMetadata.getRecordingId(), detailedMetadata.getMbMissingCredits());
+                    } else {
+                        detailedMetadata = MetadataUtils.createMetadataFromQuickScan(
+                            sourceTagsForFallback,
+                            lockedAlbumTitle,
+                            lockedAlbumArtist,
+                            lockedReleaseGroupId,
+                            lockedReleaseDate,
+                            originalAudioFile.getName()
+                        );
+                    }
                 }
             } else {
                 // 指纹识别成功，获取详细元数据
@@ -676,6 +717,15 @@ public class AudioFileProcessorService {
                             }
                         }
                     }
+                }
+
+                // 标记 AcoustID 声纹库是否已包含最终落盘的 Recording MBID
+                String resolvedRecId = MusicBrainzArtistCache.normalizeValidMbid(detailedMetadata.getRecordingId());
+                if (resolvedRecId != null) {
+                    boolean acoustIdMatchedResolved = acoustIdResult.getRecordings().stream()
+                        .anyMatch(r -> r != null && resolvedRecId.equals(
+                            MusicBrainzArtistCache.normalizeValidMbid(r.getRecordingId())));
+                    detailedMetadata.setAcoustIdMissing(!acoustIdMatchedResolved);
                 }
 
                 // 如果有锁定的专辑信息，用锁定的信息覆盖（确保专辑信息不被改变）
@@ -971,6 +1021,12 @@ public class AudioFileProcessorService {
     private static String stripExtension(String name) {
         int dot = name.lastIndexOf('.');
         return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static String stripLeadingTrackNumber(String stem) {
+        if (stem == null || stem.isBlank()) return "";
+        String cleaned = stem.trim().replaceFirst("^(?:\\d+\\s*[.-]\\s*)?\\d{1,3}\\s*(?:[._\\-\\s]+)", "").trim();
+        return cleaned.isEmpty() ? stem.trim() : cleaned;
     }
 
     /**

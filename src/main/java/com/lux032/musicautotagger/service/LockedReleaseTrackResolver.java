@@ -67,6 +67,12 @@ public class LockedReleaseTrackResolver {
 
         if (match.isFound()) {
             MusicMetadata fromRelease = match.getMetadata();
+            String baseRecMbid = MusicBrainzArtistCache.normalizeValidMbid(base.getRecordingId());
+            String releaseRecMbid = MusicBrainzArtistCache.normalizeValidMbid(fromRelease.getRecordingId());
+            // 若最终落盘到新的 Recording MBID（原 AcoustID 未命中或指向不同录音），标记 acoustIdMissing=true 便于后续手动提交声纹
+            if (releaseRecMbid != null && !releaseRecMbid.equals(baseRecMbid)) {
+                fromRelease.setAcoustIdMissing(Boolean.TRUE);
+            }
             // Release 详情不含曲目级创作信息，保留识别结果里的作曲/作词/编曲/歌词/流派
             MetadataUtils.preserveTrackCredits(base, fromRelease);
             fromRelease.setReleaseId(releaseId);

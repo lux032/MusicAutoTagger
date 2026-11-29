@@ -32,6 +32,7 @@ public class LlmArtistDisambiguator {
         + "Rules:\n"
         + "1. Choose the single candidate index (1..N) that refers to the EXACT same person/group in the album context.\n"
         + "   Credits may include a studio/unit affiliation in parentheses (e.g. 'Name (Studio)') or bilingual native+romanized forms (e.g. '雨良 Amala'); match the underlying person entity when name, sort_name, aliases, disambiguation, and album context clearly align.\n"
+        + "   For Japanese and East Asian creators, romanized credits frequently swap Given/Family order (e.g. 'Naozumi Mabuchi' vs 'Mabuchi Naozumi') or omit/expand macrons (o/ou/ō, u/uu/ū), while MusicBrainz often stores the canonical name in Kanji/Kana with sort_name in 'Family, Given' format (e.g. name='馬渕直純', sort_name='Mabuchi, Naozumi'; name='大橋柊平', sort_name='Ōhashi, Shūhei'). Treat such sort_name and name-order matches as strong positive identity evidence when the country/context agrees.\n"
         + "2. If evidence is insufficient, multiple candidates remain equally plausible, or none match, return choice_index=0.\n"
         + "3. NEVER invent IDs, names, or facts. Be conservative: a wrong match pollutes the music library.\n"
         + "4. Return ONLY one strict JSON object: {\"choice_index\":integer,\"confidence\":number,\"reason\":string}\n"

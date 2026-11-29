@@ -242,6 +242,81 @@ class ProcessedFileLoggerTest {
         }
     }
 
+    @Test
+    void acoustIdMissingPersistenceFilterMigrationAndStrictClearWorkInFileAndSqliteModes() throws Exception {
+        String relId = "44444444-4444-4444-8444-444444444444";
+        String rec1 = "77777777-7777-4777-8777-777777777771";
+        String rec2 = "77777777-7777-4777-8777-777777777772";
+        String wrongRec = "99999999-9999-4999-8999-999999999999";
+        Path fLegacy = Files.writeString(tempDir.resolve("aid-legacy.flac"), "a");
+        Path fMiss = Files.writeString(tempDir.resolve("aid-miss.flac"), "b");
+        Path fHit = Files.writeString(tempDir.resolve("aid-hit.flac"), "c");
+        Path fMigrated = Files.writeString(tempDir.resolve("aid-migrated.flac"), "d");
+
+        ProcessedRecordQuery onlyMissingAid = new ProcessedRecordQuery();
+        onlyMissingAid.missingAcoustIdOnly = true;
+
+        // 1. File mode (11-column format)
+        Path log = tempDir.resolve("acoustid-missing.log");
+        ProcessedFileLogger fileLogger = new ProcessedFileLogger(fileConfig(log, tempDir.resolve("out-aid-f")), null);
+        fileLogger.markFileAsProcessed(fLegacy.toFile(), rec1, "Artist", "Legacy", "Album", "rg-1", null, relId, "NONE", null);
+        fileLogger.markFileAsProcessed(fMiss.toFile(), rec1, "Artist", "Missed", "Album", "rg-1", fMigrated.toString(), relId, "NONE", Boolean.TRUE);
+        fileLogger.markFileAsProcessed(fHit.toFile(), rec2, "Artist", "Hit", "Album", "rg-1", null, relId, "NONE", Boolean.FALSE);
+
+        ProcessedRecordQuery.Page fPage = fileLogger.queryRecords(onlyMissingAid);
+        assertEquals(1, fPage.total);
+        assertEquals(Boolean.TRUE, fPage.items.get(0).acoustIdMissing);
+
+        // RecordMigration preserves acoustIdMissing
+        assertTrue(fileLogger.applyRecordMigrationsAtomically(List.of(
+            new ProcessedFileLogger.RecordMigration(
+                fMigrated.toFile(), rec1, "Artist", "Missed", "Album",
+                "rg-1", fMigrated.toString(), null, List.of(fMiss.toString()), List.of(),
+                relId, "NONE", Boolean.TRUE))));
+        assertEquals(Boolean.TRUE, fileLogger.findRecordsByPaths(List.of(fMigrated.toString())).get(0).acoustIdMissing);
+
+        // Strict clear rejects wrong recordingId, accepts matching recordingId
+        assertEquals(0, fileLogger.updateAcoustIdMissingStrict(
+            java.util.Map.of(fMigrated.toString(), Boolean.FALSE),
+            java.util.Map.of(fMigrated.toString(), wrongRec)));
+        assertEquals(1, fileLogger.queryRecords(onlyMissingAid).total);
+        assertEquals(1, fileLogger.updateAcoustIdMissingStrict(
+            java.util.Map.of(fMigrated.toString(), Boolean.FALSE),
+            java.util.Map.of(fMigrated.toString(), rec1)));
+        assertEquals(0, fileLogger.queryRecords(onlyMissingAid).total);
+        assertEquals(Boolean.FALSE, fileLogger.findRecordsByPaths(List.of(fMigrated.toString())).get(0).acoustIdMissing);
+
+        // 2. SQLite mode
+        MusicConfig sqliteCfg = sqliteConfig(tempDir.resolve("acoustid-missing.db"), tempDir.resolve("out-aid-db"));
+        try (DatabaseService db = new DatabaseService(sqliteCfg)) {
+            ProcessedFileLogger dbLogger = new ProcessedFileLogger(sqliteCfg, db);
+            assertTrue(dbLogger.isAcoustIdMissingColumnAvailable());
+            dbLogger.markFileAsProcessed(fLegacy.toFile(), rec1, "Artist", "Legacy", "Album", "rg-1", null, relId, "NONE", null);
+            dbLogger.markFileAsProcessed(fMiss.toFile(), rec1, "Artist", "Missed", "Album", "rg-1", fMigrated.toString(), relId, "NONE", Boolean.TRUE);
+            dbLogger.markFileAsProcessed(fHit.toFile(), rec2, "Artist", "Hit", "Album", "rg-1", null, relId, "NONE", Boolean.FALSE);
+
+            ProcessedRecordQuery.Page dbPage = dbLogger.queryRecords(onlyMissingAid);
+            assertEquals(1, dbPage.total);
+            assertEquals(Boolean.TRUE, dbPage.items.get(0).acoustIdMissing);
+
+            assertTrue(dbLogger.applyRecordMigrationsAtomically(List.of(
+                new ProcessedFileLogger.RecordMigration(
+                    fMigrated.toFile(), rec1, "Artist", "Missed", "Album",
+                    "rg-1", fMigrated.toString(), null, List.of(fMiss.toString()), List.of(),
+                    relId, "NONE", Boolean.TRUE))));
+            assertEquals(Boolean.TRUE, dbLogger.findRecordsByPaths(List.of(fMigrated.toString())).get(0).acoustIdMissing);
+
+            assertEquals(0, dbLogger.updateAcoustIdMissingStrict(
+                java.util.Map.of(fMigrated.toString(), Boolean.FALSE),
+                java.util.Map.of(fMigrated.toString(), wrongRec)));
+            assertEquals(1, dbLogger.updateAcoustIdMissingStrict(
+                java.util.Map.of(fMigrated.toString(), Boolean.FALSE),
+                java.util.Map.of(fMigrated.toString(), rec1)));
+            assertEquals(0, dbLogger.queryRecords(onlyMissingAid).total);
+            assertEquals(Boolean.FALSE, dbLogger.findRecordsByPaths(List.of(fMigrated.toString())).get(0).acoustIdMissing);
+        }
+    }
+
     private MusicConfig sqliteConfig(Path dbPath, Path output) throws Exception {
         Files.createDirectories(output);
         var ctor = MusicConfig.class.getDeclaredConstructor();

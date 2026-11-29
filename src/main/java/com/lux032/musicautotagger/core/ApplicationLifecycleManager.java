@@ -282,6 +282,9 @@ public class ApplicationLifecycleManager {
             coverArtService, fileSystemUtils, () -> fileMonitor);
         processedRecordService.setRecoveryService(recoveryService);
         processedRecordService.setReviewQueueService(reviewQueueService);
+        processedRecordService.setMusicBrainzClient(musicBrainzClient);
+        processedRecordService.setFingerprintService(fingerprintService);
+        processedRecordService.setTagWriter(tagWriter);
         processedRecordService.setActiveCreditsContributionLookup((relId, dirHint) ->
             contributionStore.findActiveCreditsEnrichmentByReleaseId(relId, dirHint)
                 .map(com.lux032.musicautotagger.model.MbContributionItem::getId)

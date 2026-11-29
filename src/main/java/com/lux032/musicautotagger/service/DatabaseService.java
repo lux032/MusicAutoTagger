@@ -178,6 +178,7 @@ public class DatabaseService implements AutoCloseable {
                 + "folder_path VARCHAR(1000), "
                 + "mb_release_id VARCHAR(100), "
                 + "mb_missing_credits VARCHAR(16), "
+                + "acoustid_missing INTEGER, "
                 + "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
                 + "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
             "CREATE INDEX IF NOT EXISTS idx_pf_file_hash ON processed_files(file_hash)",

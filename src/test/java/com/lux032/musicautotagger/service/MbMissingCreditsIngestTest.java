@@ -179,4 +179,44 @@ class MbMissingCreditsIngestTest {
         // copyWithoutHeavyFields 必须完整保留 mbMissingCredits
         assertEquals("C,L,A", merged.copyWithoutHeavyFields().getMbMissingCredits());
     }
+
+    @Test
+    void lockedReleaseTrackResolverMarksAcoustIdMissingWhenResolvingUnfingerprintedTrack() throws Exception {
+        MusicConfig config = newConfig();
+        MusicBrainzClient client = new MusicBrainzClient(config) {
+            @Override
+            synchronized void rateLimit() { }
+
+            @Override
+            String executeRequest(String url) throws IOException {
+                if (url.contains("/release/" + REL_ID)) {
+                    return RELEASE_JSON;
+                }
+                throw new NonRetryableHttpException(404);
+            }
+        };
+
+        // 1. AcoustID 未命中（base.recordingId == null）但定位到 Release 曲目 -> 必须标 acoustIdMissing=true 且保留 mbMissingCredits
+        MusicMetadata unfingerprinted = new MusicMetadata();
+        unfingerprinted.setTitle("Empty Credits Track");
+        LockedReleaseTrackResolver resolver = new LockedReleaseTrackResolver(client);
+        LockedReleaseTrackResolver.Resolution resMiss = resolver.resolve(
+            unfingerprinted, 180, REL_ID, RG_ID, "Sample Album", "Sample Artist", "Single", false);
+        assertEquals(MusicBrainzClient.TrackMatchType.TITLE_AND_DURATION, resMiss.getMatchType());
+        assertEquals(REC_3, resMiss.getMetadata().getRecordingId());
+        assertEquals("C,L,A", resMiss.getMetadata().getMbMissingCredits());
+        assertEquals(Boolean.TRUE, resMiss.getMetadata().getAcoustIdMissing());
+        assertEquals(Boolean.TRUE, resMiss.getMetadata().copyWithoutHeavyFields().getAcoustIdMissing());
+
+        // 2. AcoustID 已经命中同一个 Recording MBID（acoustIdMissing=false）-> 必须保留 acoustIdMissing=false
+        MusicMetadata fingerprinted = new MusicMetadata();
+        fingerprinted.setRecordingId(REC_1);
+        fingerprinted.setTitle("Vocal Track Missing Arranger");
+        fingerprinted.setAcoustIdMissing(Boolean.FALSE);
+        LockedReleaseTrackResolver.Resolution resHit = resolver.resolve(
+            fingerprinted, 200, REL_ID, RG_ID, "Sample Album", "Sample Artist", "Single", false);
+        assertEquals(REC_1, resHit.getMetadata().getRecordingId());
+        assertEquals("A", resHit.getMetadata().getMbMissingCredits());
+        assertEquals(Boolean.FALSE, resHit.getMetadata().getAcoustIdMissing());
+    }
 }

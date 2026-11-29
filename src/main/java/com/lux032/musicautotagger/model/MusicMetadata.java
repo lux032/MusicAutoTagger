@@ -104,6 +104,8 @@ public class MusicMetadata {
      * null=未检测/非 MB 匹配；"NONE"=MB 远端完整；"C,L,A" 等=MB 远端缺失的角色集合。
      */
     private String mbMissingCredits;
+    /** AcoustID 声纹库缺失标记：null=未检测/非 MB 匹配；true=已高置信匹配至 MB 录音但 AcoustID 无记录；false=AcoustID 已命中或已回传。 */
+    private Boolean acoustIdMissing;
     private String coverArtUrl;
     private int score;
     private int trackCount;
@@ -173,6 +175,7 @@ public class MusicMetadata {
         copy.releaseGroupId = releaseGroupId;
         copy.releaseId = releaseId;
         copy.mbMissingCredits = mbMissingCredits;
+        copy.acoustIdMissing = acoustIdMissing;
         copy.coverArtUrl = coverArtUrl;
         copy.score = score;
         copy.trackCount = trackCount;

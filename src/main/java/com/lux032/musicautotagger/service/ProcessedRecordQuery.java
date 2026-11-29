@@ -37,6 +37,8 @@ public class ProcessedRecordQuery {
     public String album;
     /** true 时仅返回 MusicBrainz 远端缺少幕后人员的记录（或包含缺失曲目的文件夹）。 */
     public boolean missingMbCreditsOnly = false;
+    /** true 时仅返回 AcoustID 缺声纹且可人工提交的记录（或包含缺声纹曲目的文件夹）。 */
+    public boolean missingAcoustIdOnly = false;
     public Sort sort = Sort.TIME_DESC;
     public int offset = 0;
     public int limit = 50;

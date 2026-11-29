@@ -48,13 +48,25 @@ public class MusicBrainzClient {
     private final CoverArtArchiveClient coverArtArchiveClient;
     private volatile MusicBrainzArtistCache artistCache;
     private static final int RELEASE_CACHE_LIMIT = 64;
-    private final java.util.Map<String, JsonNode> fullReleaseCache = Collections.synchronizedMap(
-        new LinkedHashMap<String, JsonNode>(RELEASE_CACHE_LIMIT, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(java.util.Map.Entry<String, JsonNode> eldest) {
-                return size() > RELEASE_CACHE_LIMIT;
-            }
-        });
+    private final java.util.Map<String, TimedValue<JsonNode>> fullReleaseCache =
+        lruMap(RELEASE_CACHE_LIMIT);
+
+    /** 主动失效单个 Release 的内存缓存（如手动重新识别时强制从 MusicBrainz 拉取最新关系）。 */
+    public void invalidateReleaseCache(String releaseId) {
+        if (releaseId == null || releaseId.isBlank()) {
+            return;
+        }
+        String norm = MusicBrainzArtistCache.normalizeValidMbid(releaseId);
+        fullReleaseCache.remove(releaseId.trim());
+        if (norm != null) {
+            fullReleaseCache.remove(norm);
+        }
+    }
+
+    /** 清空全部 Release 内存缓存（记录缺少 mbReleaseId 时用于手动重新识别兜底）。 */
+    public void clearReleaseCache() {
+        fullReleaseCache.clear();
+    }
     /**
      * Release Group → 时长序列缓存。快速扫描、时长序列匹配、投票后的覆盖检查会反复请求同一张专辑，
      * 每次都要过 1 秒限流。只缓存非空结果，失败 / 无数据下次仍会重试。
@@ -187,7 +199,10 @@ public class MusicBrainzClient {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("cancelled");
         }
-        String query = "artist:\"" + escaped + "\" OR alias:\"" + escaped + "\"";
+        String query = buildArtistLuceneQuery(List.of(queryName));
+        if (query.isEmpty()) {
+            return List.of();
+        }
         String encodedQuery = URLEncoder.encode(query, StandardCharsets.UTF_8);
         String url = String.format("%s/artist?query=%s&fmt=json&limit=%d",
             config.getMusicBrainzApiUrl(), encodedQuery, clampedLimit);
@@ -216,40 +231,31 @@ public class MusicBrainzClient {
         if (queryNames == null || queryNames.isEmpty()) {
             return List.of();
         }
-        LinkedHashSet<String> cleaned = new LinkedHashSet<>();
+        List<String> validNames = new ArrayList<>();
+        LinkedHashSet<String> seenEscaped = new LinkedHashSet<>();
         for (String raw : queryNames) {
             if (raw == null || raw.isBlank()) continue;
             String escaped = escapeLucenePhrase(raw);
-            if (!escaped.isEmpty()) {
-                cleaned.add(escaped);
+            if (!escaped.isEmpty() && seenEscaped.add(escaped)) {
+                validNames.add(raw.trim());
             }
-            if (cleaned.size() >= 4) {
+            if (validNames.size() >= 4) {
                 break;
             }
         }
-        if (cleaned.isEmpty()) {
+        if (validNames.isEmpty()) {
             return List.of();
         }
-        if (cleaned.size() == 1) {
-            for (String raw : queryNames) {
-                if (raw != null && !raw.isBlank() && !escapeLucenePhrase(raw).isEmpty()) {
-                    return searchArtists(raw, limit);
-                }
-            }
+        if (validNames.size() == 1) {
+            return searchArtists(validNames.get(0), limit);
         }
         int clampedLimit = Math.max(1, Math.min(25, limit));
         rateLimit();
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("cancelled");
         }
-        StringBuilder query = new StringBuilder();
-        for (String escaped : cleaned) {
-            if (query.length() > 0) {
-                query.append(" OR ");
-            }
-            query.append("artist:\"").append(escaped).append("\" OR alias:\"").append(escaped).append('"');
-        }
-        String encodedQuery = URLEncoder.encode(query.toString(), StandardCharsets.UTF_8);
+        String query = buildArtistLuceneQuery(validNames);
+        String encodedQuery = URLEncoder.encode(query, StandardCharsets.UTF_8);
         String url = String.format("%s/artist?query=%s&fmt=json&limit=%d",
             config.getMusicBrainzApiUrl(), encodedQuery, clampedLimit);
         try {
@@ -268,6 +274,60 @@ public class MusicBrainzClient {
             log.error("解析 MusicBrainz Artist 变体合并检索响应失败", e);
             throw new IOException("解析响应失败", e);
         }
+    }
+
+    private static final java.util.regex.Pattern TWO_LATIN_WORDS_PATTERN =
+        java.util.regex.Pattern.compile("^([\\p{IsLatin}'\\-]{2,})\\s+([\\p{IsLatin}'\\-]{2,})$");
+    private static final java.util.regex.Pattern COMMA_LATIN_WORDS_PATTERN =
+        java.util.regex.Pattern.compile("^([\\p{IsLatin}'\\-]{2,}),\\s*([\\p{IsLatin}'\\-]{2,})$");
+    private static final java.util.regex.Pattern SINGLE_LATIN_WORD_PATTERN =
+        java.util.regex.Pattern.compile("^[\\p{IsLatin}0-9'\\-]{2,}$");
+
+    /**
+     * 构造 MusicBrainz Artist Lucene 查询：除 artist/alias 外，对拉丁/罗马音姓名自动补充
+     * 双向 {@code sortname:"Family, Given"} 与倒序 alias 子句，解决日系汉字艺人仅在 sort-name
+     * 记录罗马音（如 "馬渕直純" / "Mabuchi, Naozumi"）导致 "Naozumi Mabuchi" 检索 0 命中的问题。
+     */
+    static String buildArtistLuceneQuery(List<String> names) {
+        if (names == null || names.isEmpty()) {
+            return "";
+        }
+        LinkedHashSet<String> clauses = new LinkedHashSet<>();
+        for (String raw : names) {
+            if (raw == null || raw.isBlank()) continue;
+            String trimmed = raw.trim();
+            String escaped = escapeLucenePhrase(trimmed);
+            if (escaped.isEmpty()) continue;
+            clauses.add("artist:\"" + escaped + "\"");
+            clauses.add("alias:\"" + escaped + "\"");
+
+            java.util.regex.Matcher two = TWO_LATIN_WORDS_PATTERN.matcher(trimmed);
+            if (two.matches()) {
+                String w1 = escapeLucenePhrase(two.group(1));
+                String w2 = escapeLucenePhrase(two.group(2));
+                if (!w1.isEmpty() && !w2.isEmpty()) {
+                    clauses.add("sortname:\"" + w2 + ", " + w1 + "\"");
+                    clauses.add("sortname:\"" + w1 + ", " + w2 + "\"");
+                    clauses.add("alias:\"" + w2 + " " + w1 + "\"");
+                }
+                continue;
+            }
+            java.util.regex.Matcher comma = COMMA_LATIN_WORDS_PATTERN.matcher(trimmed);
+            if (comma.matches()) {
+                String w1 = escapeLucenePhrase(comma.group(1));
+                String w2 = escapeLucenePhrase(comma.group(2));
+                if (!w1.isEmpty() && !w2.isEmpty()) {
+                    clauses.add("sortname:\"" + w1 + ", " + w2 + "\"");
+                    clauses.add("artist:\"" + w2 + " " + w1 + "\"");
+                    clauses.add("alias:\"" + w2 + " " + w1 + "\"");
+                }
+                continue;
+            }
+            if (SINGLE_LATIN_WORD_PATTERN.matcher(trimmed).matches()) {
+                clauses.add("sortname:\"" + escaped + "\"");
+            }
+        }
+        return String.join(" OR ", clauses);
     }
 
     /**
@@ -2332,9 +2392,9 @@ public class MusicBrainzClient {
         if (releaseId == null || releaseId.isEmpty()) {
             return null;
         }
-        JsonNode cached = fullReleaseCache.get(releaseId);
-        if (!refresh && cached != null) {
-            return cached;
+        TimedValue<JsonNode> cached = fullReleaseCache.get(releaseId);
+        if (!refresh && cached != null && cached.fresh() && cached.value != null) {
+            return cached.value;
         }
         String url = String.format("%s/release/%s?fmt=json&inc=recordings+artist-credits+labels+release-groups+media+artist-rels+recording-level-rels+work-rels+work-level-rels",
             config.getMusicBrainzApiUrl(), releaseId);
@@ -2342,7 +2402,7 @@ public class MusicBrainzClient {
         try {
             rateLimit();
             JsonNode release = objectMapper.readTree(executeRequest(url));
-            fullReleaseCache.put(releaseId, release);
+            fullReleaseCache.put(releaseId, new TimedValue<>(release));
             return release;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

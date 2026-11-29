@@ -236,9 +236,21 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
 
             checkInterrupted();
             notifyProgress(progress, "CREDITS_VERIFYING", 1, 1 + maxFollowUpRounds, citationPool.size(), null);
-            totalUsage = mergeUsage(totalUsage, runExtractionAndVerify(
-                candidate, targetTracks, baseCredits, localHints, stage1Pages, stage1Hits,
-                fetchedPages, citationPool, artist, applyProbable, false));
+            try {
+                totalUsage = mergeUsage(totalUsage, runExtractionAndVerify(
+                    candidate, targetTracks, baseCredits, localHints, stage1Pages, stage1Hits,
+                    fetchedPages, citationPool, artist, applyProbable, false));
+            } catch (LlmClient.LlmException firstErr) {
+                if (Thread.currentThread().isInterrupted() || "interrupted".equals(firstErr.getMessage())) {
+                    throw firstErr;
+                }
+                log.warn("幕后人员首轮 LLM 提取遇到瞬时异常（将自动重试 1 次）: {}", firstErr.getMessage());
+                Thread.sleep(1200L);
+                checkInterrupted();
+                totalUsage = mergeUsage(totalUsage, runExtractionAndVerify(
+                    candidate, targetTracks, baseCredits, localHints, stage1Pages, stage1Hits,
+                    fetchedPages, citationPool, artist, applyProbable, false));
+            }
 
             // ==================== Stage 2: 状态压缩受控补漏微循环 ====================
             for (int round = 1; round <= maxFollowUpRounds; round++) {
@@ -412,14 +424,28 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             }
         }
 
-        int maxTokens = Math.max(1500, Math.min(4096, config.getLlmWebSearchMaxTokens()));
+        // 大专辑（如 10+ 首）逐轨证据 JSON 较长，按曲目数动态放宽输出上限至最多 8192，避免输出被 4096 截断导致解析为空
+        int neededTokens = Math.min(8192, Math.max(2500, targetTracks.size() * 480));
+        int configuredMax = config.getLlmWebSearchMaxTokens();
+        int maxTokens = Math.max(neededTokens, Math.min(8192, Math.max(1500, configuredMax)));
         LlmClient.LlmResponse resp = llmClient.complete(EXTRACT_SYSTEM, userPrompt.toString(), maxTokens);
-        JsonObject parsed = LlmAlbumJudge.parseJsonObject(resp.getText());
+        String text = resp == null ? null : resp.getText();
+        JsonObject parsed = LlmAlbumJudge.parseJsonObject(text);
+        if ((parsed == null || !parsed.has("tracks") || !parsed.get("tracks").isJsonArray())
+                && !isFollowUp && !Thread.currentThread().isInterrupted()) {
+            log.warn("幕后人员首轮 LLM 提取返回非合法 JSON（len={}），自动重试 1 次", text == null ? 0 : text.length());
+            resp = llmClient.complete(EXTRACT_SYSTEM, userPrompt.toString(), Math.min(8192, maxTokens + 1500));
+            text = resp == null ? null : resp.getText();
+            parsed = LlmAlbumJudge.parseJsonObject(text);
+        }
         if (parsed != null && parsed.has("tracks") && parsed.get("tracks").isJsonArray()) {
             applyParsedExtractions(parsed.getAsJsonArray("tracks"), targetTracks,
                 allFetchedPages, allCitationPool, artist, applyProbable);
+        } else {
+            log.warn("幕后人员 LLM 提取未能解析出 tracks 数组（isFollowUp={}, len={}）",
+                isFollowUp, text == null ? 0 : text.length());
         }
-        return resp.getUsage();
+        return resp == null ? null : resp.getUsage();
     }
 
     private void applyParsedExtractions(

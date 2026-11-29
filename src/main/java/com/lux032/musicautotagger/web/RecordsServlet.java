@@ -4,7 +4,9 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.lux032.musicautotagger.config.MusicConfig;
 import com.lux032.musicautotagger.model.ProcessedRecord;
+import com.lux032.musicautotagger.service.AudioFingerprintService;
 import com.lux032.musicautotagger.service.DatabaseService;
+import com.lux032.musicautotagger.service.MusicBrainzReleaseBackfillService;
 import com.lux032.musicautotagger.service.ProcessedRecordQuery;
 import com.lux032.musicautotagger.service.ProcessedRecordService;
 import jakarta.servlet.http.HttpServlet;
@@ -79,6 +81,8 @@ public class RecordsServlet extends HttpServlet {
                 body.put("storage", storageName());
                 body.put("monitoringActive", service.isMonitoringActive());
                 body.put("monitoringPaused", service.isMonitoringPaused());
+                body.put("acoustIdReady", service.isAcoustIdReady());
+                body.put("acoustIdUserKeySet", service.isAcoustIdUserKeySet());
                 respond(resp, 200, body);
             } else if ("folder-files".equals(action)) {
                 String folder = req.getParameter("folder");
@@ -109,7 +113,8 @@ public class RecordsServlet extends HttpServlet {
             return;
         }
         String action = action(req);
-        if (!"preview".equals(action) && !"forget".equals(action) && !"reidentify".equals(action)) {
+        if (!"preview".equals(action) && !"forget".equals(action)
+                && !"reidentify".equals(action) && !"submit-acoustid".equals(action)) {
             respond(resp, 404, Map.of("error", "unknown.action"));
             return;
         }
@@ -117,6 +122,10 @@ public class RecordsServlet extends HttpServlet {
         Map<String, Object> body = readBody(req);
         List<String> paths = stringList(body.get("paths"));
         List<String> folders = stringList(body.get("folders"));
+        String singleFolder = str(body.get("folderPath"));
+        if (singleFolder != null && !singleFolder.isBlank() && !folders.contains(singleFolder)) {
+            folders.add(singleFolder);
+        }
         ProcessedRecordQuery filter = body.get("filter") instanceof Map<?, ?> m ? queryFromMap(m) : null;
         if (paths.isEmpty() && folders.isEmpty() && filter == null) {
             respond(resp, 400, Map.of("error", "records.no.target"));
@@ -129,11 +138,23 @@ public class RecordsServlet extends HttpServlet {
             switch (action) {
                 case "preview": result = service.preview(targets); break;
                 case "forget": result = service.forget(targets); break;
+                case "submit-acoustid": result = service.submitAcoustIdFingerprints(targets); break;
                 default: result = service.reidentify(targets); break;
             }
             Map<String, Object> out = new LinkedHashMap<>(result);
             out.put("success", true);
             respond(resp, 200, out);
+        } catch (MusicBrainzReleaseBackfillService.BackfillException e) {
+            // 仅返回固定安全错误码，绝不透传可能回显密钥的原文
+            respond(resp, e.getHttpStatus(), Map.of("error", e.getErrorCode()));
+        } catch (AudioFingerprintService.AcoustIdSubmitException e) {
+            respond(resp, e.getHttpStatus(), Map.of("error", e.getErrorCode()));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            respond(resp, 503, Map.of("error", "operation.interrupted"));
+        } catch (IOException e) {
+            log.warn("处理记录 AcoustID 提交失败: {}", e.getMessage());
+            respond(resp, 502, Map.of("error", "acoustid.submit.failed"));
         } catch (RuntimeException e) {
             log.error("处理记录操作失败: {}", action, e);
             respond(resp, 500, Map.of("error", "records.operation.failed", "message", String.valueOf(e.getMessage())));
@@ -150,12 +171,13 @@ public class RecordsServlet extends HttpServlet {
         PrintWriter w = resp.getWriter();
         w.write('\uFEFF'); // BOM：让 Excel 以 UTF-8 打开，中文/日文不乱码
         w.write(csvLine("status", "processed_time", "artist", "title", "album", "recording_id",
-            "release_group_id", "mb_release_id", "mb_missing_credits", "file_path", "target_file_path", "folder_path"));
+            "release_group_id", "mb_release_id", "mb_missing_credits", "acoustid_missing", "file_path", "target_file_path", "folder_path"));
         int[] written = {0};
         service.exportStream(query, EXPORT_LIMIT, r -> {
             String folderPath = r.folderPath != null ? r.folderPath : service.resolveFolderPath(r.filePath);
+            String acoustIdFlag = r.acoustIdMissing == null ? "" : (r.acoustIdMissing ? "1" : "0");
             w.write(csvLine(r.status == null ? "" : r.status.name(), r.processedTime, r.artist, r.title, r.album,
-                r.recordingId, r.releaseGroupId, r.mbReleaseId, r.mbMissingCredits, r.filePath, r.targetFilePath, folderPath));
+                r.recordingId, r.releaseGroupId, r.mbReleaseId, r.mbMissingCredits, acoustIdFlag, r.filePath, r.targetFilePath, folderPath));
             if ((++written[0] % 500) == 0) {
                 w.flush();
             }
@@ -191,7 +213,7 @@ public class RecordsServlet extends HttpServlet {
 
     private ProcessedRecordQuery queryFromParams(HttpServletRequest req) {
         Map<String, Object> map = new HashMap<>();
-        for (String key : new String[]{"view", "q", "status", "album", "sort", "offset", "limit", "missingMbCredits"}) {
+        for (String key : new String[]{"view", "q", "status", "album", "sort", "offset", "limit", "missingMbCredits", "missingAcoustId"}) {
             String v = req.getParameter(key);
             if (v != null) map.put(key, v);
         }
@@ -205,6 +227,7 @@ public class RecordsServlet extends HttpServlet {
         q.keyword = str(map.get("q"));
         q.album = str(map.get("album"));
         q.missingMbCreditsOnly = boolValue(map.get("missingMbCredits"));
+        q.missingAcoustIdOnly = boolValue(map.get("missingAcoustId"));
         q.sort = ProcessedRecordQuery.Sort.parse(str(map.get("sort")));
         String status = str(map.get("status"));
         if (status != null && !status.isBlank() && !"ALL".equalsIgnoreCase(status)) {

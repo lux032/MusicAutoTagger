@@ -29,6 +29,8 @@ public class ProcessedRecord {
     public String mbReleaseId;
     /** MusicBrainz 远端幕后人员缺失标记：null=未检测；"NONE"=齐全；"C,L,A" 等=缺对应角色。 */
     public String mbMissingCredits;
+    /** AcoustID 声纹库缺失标记：null=未检测/历史记录；true=MB 已匹配录音但 AcoustID 无记录；false=已有声纹或已提交。 */
+    public Boolean acoustIdMissing;
     /** yyyy-MM-dd HH:mm:ss */
     public String processedTime;
     public Status status;

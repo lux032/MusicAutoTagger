@@ -147,7 +147,8 @@ public class AlbumBatchProcessor {
                     metadata.getReleaseGroupId(),
                     writeResult.getTargetFile() == null ? null : writeResult.getTargetFile().getAbsolutePath(),
                     metadata.getReleaseId(),
-                    metadata.getMbMissingCredits()
+                    metadata.getMbMissingCredits(),
+                    metadata.getAcoustIdMissing()
                 );
 
                 if (!recoveryWorkspaceActive && writeResult.getTargetFile() != null

@@ -39,6 +39,7 @@ class RecordsServletTest {
     Path tempDir;
 
     private Server server;
+    private MusicConfig config;
     private DatabaseService db;
     private ProcessedFileLogger logger;
     private ProcessedRecordService service;
@@ -50,9 +51,11 @@ class RecordsServletTest {
     void start() throws Exception {
         var ctor = MusicConfig.class.getDeclaredConstructor();
         ctor.setAccessible(true);
-        MusicConfig config = ctor.newInstance();
+        config = ctor.newInstance();
         config.setDbSqlitePath(tempDir.resolve("web.db").toString());
         config.setMonitorDirectory(tempDir.resolve("music").toString());
+        config.setOutputDirectory(tempDir.resolve("output").toString());
+        Files.createDirectories(tempDir.resolve("output"));
         db = new DatabaseService(config);
         logger = new ProcessedFileLogger(config, db);
 
@@ -240,5 +243,89 @@ class RecordsServletTest {
         assertEquals(2, folder.get("mbMissingCreditsCheckedCount").getAsInt());
         assertEquals(relId, folder.get("primaryReleaseId").getAsString());
         assertEquals("contrib-credits-1", folder.get("activeContributionId").getAsString());
+    }
+
+    @Test
+    void missingAcoustIdFilterAndManualSubmitAcoustIdEndpointWorkEndToEnd() throws Exception {
+        String relId = "3a0de701-4829-45f7-86a4-0984254df70b";
+        String recMiss = "3a2e99ac-6e92-4078-b114-83cd2981a46d";
+        String recHit = "3a2e99ac-6e92-4078-b114-83cd2981a46e";
+        Path srcDir = Files.createDirectories(tempDir.resolve("music/LusterPiece"));
+        Path outDir = Files.createDirectories(tempDir.resolve("output/Artist/LusterPiece"));
+        Path src1 = Files.writeString(srcDir.resolve("01.flac"), "audio1");
+        Path src2 = Files.writeString(srcDir.resolve("02.flac"), "audio2");
+        Path out1 = Files.writeString(outDir.resolve("01.flac"), "audio1-out");
+        Path out2 = Files.writeString(outDir.resolve("02.flac"), "audio2-out");
+
+        logger.markFileAsProcessed(src1.toFile(), recMiss, "鈴木このみ", "Luster piece", "Luster piece",
+            "rg-luster", out1.toString(), relId, "NONE", Boolean.TRUE);
+        logger.markFileAsProcessed(src2.toFile(), recHit, "鈴木このみ", "Luster piece (Inst)", "Luster piece",
+            "rg-luster", out2.toString(), relId, "NONE", Boolean.FALSE);
+
+        // 1. 筛选 missingAcoustId=1 在文件与文件夹视图均只命中缺声纹记录
+        JsonObject fileList = gson.fromJson(get("/api/records/list?view=file&missingAcoustId=1").body(), JsonObject.class);
+        assertEquals(1, fileList.get("total").getAsInt());
+        assertFalse(fileList.get("acoustIdUserKeySet").getAsBoolean());
+        assertTrue(fileList.getAsJsonArray("items").get(0).getAsJsonObject().get("acoustIdMissing").getAsBoolean());
+
+        JsonObject folderList = gson.fromJson(get("/api/records/list?view=folder&missingAcoustId=1").body(), JsonObject.class);
+        assertEquals(1, folderList.get("total").getAsInt());
+        JsonObject folder = folderList.getAsJsonArray("items").get(0).getAsJsonObject();
+        assertEquals("LusterPiece", folder.get("folderName").getAsString());
+        assertEquals(1, folder.get("acoustIdMissingCount").getAsInt());
+        String folderPath = folder.get("folderPath").getAsString();
+
+        // 2. 未配置 userApiKey 时返回 400 + 固定错误码（不泄露密钥）
+        config.setAcoustIdApiKey("client-key-test");
+        config.setAcoustIdUserApiKey("");
+        String folderPayload = gson.toJson(java.util.Map.of("folders", java.util.List.of(folderPath)));
+        HttpResponse<String> noUserKey = post("/api/records/submit-acoustid", folderPayload, "tok");
+        assertEquals(400, noUserKey.statusCode());
+        assertEquals("acoustid.user.key.missing", gson.fromJson(noUserKey.body(), JsonObject.class).get("error").getAsString());
+
+        // 3. 配置 userApiKey + stub AudioFingerprintService -> 提交成功、跳过已命中曲目、并清除 acoustid_missing
+        config.setAcoustIdUserApiKey("user-key-test");
+        java.util.List<String> submittedRecIds = new java.util.ArrayList<>();
+        com.lux032.musicautotagger.service.AudioFingerprintService stubFp =
+            new com.lux032.musicautotagger.service.AudioFingerprintService(config) {
+                @Override
+                public AudioFingerprint generateFingerprint(File audioFile) {
+                    AudioFingerprint fp = new AudioFingerprint();
+                    fp.setDuration(240);
+                    fp.setFingerprint("AQAA-stub-fp");
+                    return fp;
+                }
+
+                @Override
+                public AcoustIdSubmitResult submitFingerprints(
+                        java.util.List<AcoustIdSubmissionItem> items,
+                        java.util.function.Consumer<java.util.List<String>> onBatchSubmitted) {
+                    java.util.List<String> ids = new java.util.ArrayList<>();
+                    for (AcoustIdSubmissionItem it : items) {
+                        submittedRecIds.add(it.recordingMbid());
+                        ids.add(it.recordingMbid());
+                    }
+                    if (onBatchSubmitted != null) {
+                        onBatchSubmitted.accept(ids);
+                    }
+                    return new AcoustIdSubmitResult(true, items.size(), java.util.List.of("sub-1"));
+                }
+            };
+        service.setFingerprintService(stubFp);
+
+        HttpResponse<String> okResp = post("/api/records/submit-acoustid", folderPayload, "tok");
+        assertEquals(200, okResp.statusCode());
+        JsonObject okBody = gson.fromJson(okResp.body(), JsonObject.class);
+        assertTrue(okBody.get("success").getAsBoolean());
+        assertEquals(1, okBody.get("submittedCount").getAsInt());
+        assertEquals(1, okBody.get("skippedCount").getAsInt());
+        assertEquals(1, okBody.get("syncedRecordCount").getAsInt());
+        assertEquals(java.util.List.of(recMiss), submittedRecIds);
+
+        // 再次查询缺声纹列表应清零
+        JsonObject after = gson.fromJson(get("/api/records/list?view=file&missingAcoustId=1").body(), JsonObject.class);
+        assertEquals(0, after.get("total").getAsInt());
+        assertTrue(after.get("acoustIdReady").getAsBoolean());
+        assertTrue(after.get("acoustIdUserKeySet").getAsBoolean());
     }
 }

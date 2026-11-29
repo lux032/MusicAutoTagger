@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="app.css?v=11">
     <script src="i18n.js?v=1"></script>
     <script src="ui.js?v=1"></script>
-    <script src="errors.js?v=2"></script>
+    <script src="errors.js?v=3"></script>
     <script src="api.js?v=1"></script>
     <script src="shell.js?v=2"></script>
     <script src="search-queue.js?v=4"></script>
@@ -58,8 +58,11 @@
         .filter-toggle svg { width: 14px; height: 14px; flex: 0 0 auto; }
         .filter-toggle:hover { border-color: #e6b86a; color: #9a5b00; background: #fffbf2; }
         .filter-toggle.active { background: var(--warn-soft); color: #9a5b00; border-color: #e6b86a; box-shadow: var(--shadow-sm); }
+        .filter-toggle.acoustid:hover { border-color: #9bbef5; color: #1d4ed8; background: #f3f7ff; }
+        .filter-toggle.acoustid.active { background: #eaf2ff; color: #1d4ed8; border-color: #9bbef5; box-shadow: var(--shadow-sm); }
         .badge.mb-missing { background: var(--warn-soft); color: #9a5b00; border: 1px solid #f2d29b; }
         .badge.mb-ok { background: var(--success-soft, #eaf7ef); color: var(--success); border: 1px solid #c6e9d2; }
+        .badge.acoustid-missing { background: #eaf2ff; color: #1d4ed8; border: 1px solid #bfd6fc; }
         .chip {
             display: inline-flex; align-items: center; gap: 6px; background: var(--primary-soft); color: var(--primary-dark);
             border-radius: 999px; padding: 4px 6px 4px 12px; font-size: 12.5px; font-weight: 600; max-width: 100%;
@@ -85,7 +88,7 @@
         .list.is-loading { opacity: .55; pointer-events: none; }
         .row {
             display: grid; align-items: center; gap: 12px;
-            grid-template-columns: 22px minmax(0, 2.2fr) minmax(0, 1.3fr) 156px 110px 136px;
+            grid-template-columns: 22px minmax(0, 2.2fr) minmax(0, 1.3fr) 168px 104px 172px;
             padding: 9px 12px; border-bottom: 1px solid var(--border); background: #fff; cursor: pointer;
         }
         .row:last-child { border-bottom: none; }
@@ -140,7 +143,7 @@
         .folder-children-msg.err { color: var(--danger); }
         .child-row {
             display: grid; align-items: center; gap: 12px;
-            grid-template-columns: 22px minmax(0, 2.2fr) minmax(0, 1.3fr) 156px 110px 136px;
+            grid-template-columns: 22px minmax(0, 2.2fr) minmax(0, 1.3fr) 168px 104px 172px;
             padding: 8px 12px 8px 30px; border-bottom: 1px dashed var(--border); background: transparent; cursor: pointer;
         }
         .child-row:last-child { border-bottom: none; }
@@ -176,6 +179,9 @@
         .icon-action.credits:hover { color: #8c4f00; border-color: #f2d29b; background: var(--warn-soft); }
         .icon-action.credits.active-card { color: var(--primary); background: var(--primary-soft); border-color: var(--primary-line); }
         .icon-action.credits.active-card:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
+        .icon-action.acoustid { color: #2563eb; }
+        .icon-action.acoustid:hover { color: #1d4ed8; border-color: #bfd6fc; background: #eaf2ff; }
+        .icon-action:disabled { opacity: .45; cursor: wait; }
 
         .sort-head { border: none; background: none; font: inherit; color: inherit; cursor: pointer; padding: 0; display: inline-flex; gap: 4px; align-items: center; }
         .sort-head:hover { color: var(--primary); }
@@ -342,6 +348,10 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"></path></svg>
                 <span data-i18n="records.mb.filter.missing">仅看 MB 缺幕后人员</span>
             </button>
+            <button type="button" class="filter-toggle acoustid" id="missingAcoustIdToggle" aria-pressed="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                <span data-i18n="records.acoustid.filter.missing">仅看 AcoustID 缺声纹</span>
+            </button>
             <div class="chip" id="albumChip" style="display:none;">
                 <span id="albumChipText"></span>
                 <button type="button" onclick="setAlbum('')" aria-label="clear">×</button>
@@ -355,6 +365,10 @@
             <button class="btn primary sm" onclick="bulk('reidentify')">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"></path><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
                 <span data-i18n="records.action.reidentify">重新识别</span>
+            </button>
+            <button class="btn soft sm" onclick="bulk('submit-acoustid')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                <span data-i18n="records.acoustid.action.submit.bulk">提交声纹</span>
             </button>
             <button class="btn danger-soft sm" onclick="bulk('forget')" data-i18n="records.action.forget">删除记录</button>
             <button class="btn ghost sm" onclick="clearSelection()" data-i18n="records.action.clear.selection">取消选择</button>
@@ -434,10 +448,12 @@
     const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
     const ICON_SPARK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"></path></svg>';
     const ICON_CONTRIB = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path><path d="M5 19h14"></path></svg>';
+    const ICON_FINGERPRINT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>';
 
-    const state = { view: 'folder', q: '', status: 'ALL', album: '', missingMbCredits: false, sort: 'TIME_DESC', page: 0, size: 50 };
+    const state = { view: 'folder', q: '', status: 'ALL', album: '', missingMbCredits: false, missingAcoustId: false, sort: 'TIME_DESC', page: 0, size: 50 };
     let csrfToken = null;
     let items = [], total = 0, totalFiles = 0, counts = {}, monitoring = { active: false, paused: false };
+    let acoustIdReady = false, acoustIdUserKeySet = false;
     let selected = new Map();      // filePath -> record 或 folderPath -> folderRecord
     let allMatching = false;       // 「选择全部匹配结果」：批量操作改为按筛选条件提交
     let expandedFolders = new Set();
@@ -485,6 +501,7 @@
         state.status = ['ALL', 'SUCCESS', 'FAILED', 'OTHER'].includes(p.get('status')) ? p.get('status') : 'ALL';
         state.album = p.get('album') || '';
         state.missingMbCredits = p.get('missingMbCredits') === '1' || p.get('missingMbCredits') === 'true';
+        state.missingAcoustId = p.get('missingAcoustId') === '1' || p.get('missingAcoustId') === 'true';
         const sorts = ['TIME_DESC', 'TIME_ASC', 'ALBUM', 'ARTIST', 'TITLE', 'PATH'];
         state.sort = sorts.includes(p.get('sort')) ? p.get('sort') : 'TIME_DESC';
         if (isFolderView() && state.sort === 'TITLE') state.sort = 'TIME_DESC';
@@ -500,6 +517,7 @@
         if (state.status !== 'ALL') p.set('status', state.status);
         if (state.album) p.set('album', state.album);
         if (state.missingMbCredits) p.set('missingMbCredits', '1');
+        if (state.missingAcoustId) p.set('missingAcoustId', '1');
         if (state.sort !== 'TIME_DESC') p.set('sort', state.sort);
         if (state.page > 0) p.set('page', String(state.page + 1));
         const qs = p.toString();
@@ -507,7 +525,15 @@
     }
 
     function filterObject() {
-        return { view: state.view, q: state.q, status: state.status, album: state.album, missingMbCredits: state.missingMbCredits, sort: state.sort };
+        return {
+            view: state.view,
+            q: state.q,
+            status: state.status,
+            album: state.album,
+            missingMbCredits: state.missingMbCredits,
+            missingAcoustId: state.missingAcoustId,
+            sort: state.sort
+        };
     }
 
     function queryString(withPaging) {
@@ -517,6 +543,7 @@
         if (state.status !== 'ALL') p.set('status', state.status);
         if (state.album) p.set('album', state.album);
         if (state.missingMbCredits) p.set('missingMbCredits', '1');
+        if (state.missingAcoustId) p.set('missingAcoustId', '1');
         p.set('sort', state.sort);
         if (withPaging) {
             p.set('offset', String(state.page * state.size));
@@ -564,6 +591,10 @@
         });
         document.getElementById('missingCreditsToggle').addEventListener('click', () => {
             state.missingMbCredits = !state.missingMbCredits;
+            resetAndLoad();
+        });
+        document.getElementById('missingAcoustIdToggle').addEventListener('click', () => {
+            state.missingAcoustId = !state.missingAcoustId;
             resetAndLoad();
         });
         window.addEventListener('mat:search-queue', e => {
@@ -645,6 +676,11 @@
             mct.classList.toggle('active', !!state.missingMbCredits);
             mct.setAttribute('aria-pressed', state.missingMbCredits ? 'true' : 'false');
         }
+        const mat = document.getElementById('missingAcoustIdToggle');
+        if (mat) {
+            mat.classList.toggle('active', !!state.missingAcoustId);
+            mat.setAttribute('aria-pressed', state.missingAcoustId ? 'true' : 'false');
+        }
         const chip = document.getElementById('albumChip');
         chip.style.display = state.album ? 'inline-flex' : 'none';
         document.getElementById('albumChipText').textContent = TF('records.album.filter', state.album);
@@ -690,6 +726,8 @@
             totalFiles = d.totalFiles || 0;
             counts = d.counts || {};
             monitoring = { active: !!d.monitoringActive, paused: !!d.monitoringPaused };
+            acoustIdReady = !!d.acoustIdReady;
+            acoustIdUserKeySet = !!d.acoustIdUserKeySet;
             document.getElementById('errorBox').style.display = 'none';
 
             // 删除后当前页可能已经越界，回退到最后一页
@@ -772,7 +810,7 @@
     }
 
     function hasFilters() {
-        return !!(state.q || state.album || state.status !== 'ALL' || state.missingMbCredits);
+        return !!(state.q || state.album || state.status !== 'ALL' || state.missingMbCredits || state.missingAcoustId);
     }
 
     function isMissingMbCredits(code) {
@@ -890,6 +928,7 @@
                         <div class="badges">
                             ${folderStatusBadges(f)}
                             ${f.mbMissingCreditsCount > 0 ? `<span class="badge mb-missing" title="${esc(TF('records.mb.missing.folder.tip', f.mbMissingCreditsCount))}">${esc(TF('records.mb.missing.folder.badge', f.mbMissingCreditsCount, f.mbMissingCreditsCheckedCount || f.successCount || f.totalCount))}</span>` : ''}
+                            ${f.acoustIdMissingCount > 0 ? `<span class="badge acoustid-missing" title="${esc(TF('records.acoustid.missing.folder.tip', f.acoustIdMissingCount))}">${esc(TF('records.acoustid.missing.folder.badge', f.acoustIdMissingCount, f.successCount || f.totalCount))}</span>` : ''}
                         </div>
                         ${folderStatusSub(f)}
                         ${f.missingSourceCount > 0 ? `<span class="warn-text">${esc(TF('records.folder.missing.source', f.missingSourceCount))}</span>` : ''}
@@ -901,6 +940,9 @@
                             : (f.mbMissingCreditsCount > 0
                                 ? `<button class="icon-action credits" data-folder-act="enrich-credits" data-i="${i}" title="${esc(T('records.mb.action.enrich.folder'))}">${ICON_SPARK}</button>`
                                 : '')}
+                        ${f.acoustIdMissingCount > 0
+                            ? `<button class="icon-action acoustid" data-folder-act="submit-acoustid" data-i="${i}" title="${esc(T('records.acoustid.action.submit.folder'))}">${ICON_FINGERPRINT}</button>`
+                            : ''}
                         <button class="icon-action" data-folder-act="reidentify" data-i="${i}" title="${esc(T('records.folder.action.reidentify'))}">${ICON_REID}</button>
                         <button class="icon-action danger" data-folder-act="forget" data-i="${i}" title="${esc(T('records.folder.action.forget'))}">${ICON_TRASH}</button>
                         <button class="icon-action" data-folder-act="toggle" data-i="${i}" title="${esc(T(isOpen ? 'records.folder.collapse' : 'records.folder.expand'))}">${isOpen ? ICON_COLLAPSE : ICON_EXPAND}</button>
@@ -1012,6 +1054,9 @@
                         : (r.status === 'SUCCESS' && isMissingMbCredits(r.mbMissingCredits)
                             ? `<button class="icon-action credits" data-child-act="enrich-credits" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.mb.action.enrich.file'))}">${ICON_SPARK}</button>`
                             : '')}
+                    ${r.status === 'SUCCESS' && r.acoustIdMissing === true
+                        ? `<button class="icon-action acoustid" data-child-act="submit-acoustid" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.acoustid.action.submit.file'))}">${ICON_FINGERPRINT}</button>`
+                        : ''}
                     <button class="icon-action" data-child-act="reidentify" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.action.reidentify'))}">${ICON_REID}</button>
                     <button class="icon-action danger" data-child-act="forget" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.action.forget'))}">${ICON_TRASH}</button>
                     <button class="icon-action" data-child-act="detail" data-fi="${fi}" data-ci="${ci}" title="${esc(T('records.action.detail'))}">${ICON_INFO}</button>
@@ -1047,6 +1092,9 @@
                         : (r.status === 'SUCCESS' && isMissingMbCredits(r.mbMissingCredits)
                             ? `<button class="icon-action credits" data-act="enrich-credits" data-i="${i}" title="${esc(T('records.mb.action.enrich.file'))}">${ICON_SPARK}</button>`
                             : '')}
+                    ${r.status === 'SUCCESS' && r.acoustIdMissing === true
+                        ? `<button class="icon-action acoustid" data-act="submit-acoustid" data-i="${i}" title="${esc(T('records.acoustid.action.submit.file'))}">${ICON_FINGERPRINT}</button>`
+                        : ''}
                     <button class="icon-action" data-act="reidentify" data-i="${i}" title="${esc(T('records.action.reidentify'))}">${ICON_REID}</button>
                     <button class="icon-action danger" data-act="forget" data-i="${i}" title="${esc(T('records.action.forget'))}">${ICON_TRASH}</button>
                     <button class="icon-action" data-act="detail" data-i="${i}" title="${esc(T('records.action.detail'))}">${ICON_INFO}</button>
@@ -1074,6 +1122,9 @@
             if (id === 'ONLINE_SEARCH') html += `<span class="badge unverified">${esc(T('records.status.online'))}</span>`;
             if (isMissingMbCredits(r.mbMissingCredits)) {
                 html += `<span class="badge mb-missing" title="${esc(T('records.mb.missing.file.tip'))}">${esc(TF('records.mb.missing.file.badge', formatMissingRoles(r.mbMissingCredits)))}</span>`;
+            }
+            if (r.acoustIdMissing === true) {
+                html += `<span class="badge acoustid-missing" title="${esc(T('records.acoustid.missing.file.tip'))}">${esc(T('records.acoustid.missing.file.badge'))}</span>`;
             }
             return html;
         }
@@ -1195,6 +1246,7 @@
             if (!r) return;
             if (childAct.dataset.childAct === 'detail') openDetail(r);
             else if (childAct.dataset.childAct === 'enrich-credits') triggerEnrichCredits({ filePath: r.filePath }, r.title || r.fileName);
+            else if (childAct.dataset.childAct === 'submit-acoustid') triggerSubmitAcoustId({ paths: [r.filePath] }, r.title || r.fileName, childAct);
             else runAction(childAct.dataset.childAct, { paths: [r.filePath] });
             return;
         }
@@ -1220,6 +1272,7 @@
             if (!f) return;
             if (folderAct.dataset.folderAct === 'toggle') toggleFolderExpand(f.folderPath);
             else if (folderAct.dataset.folderAct === 'enrich-credits') triggerEnrichCredits({ folderPath: f.folderPath }, f.primaryAlbum || folderDisplayName(f));
+            else if (folderAct.dataset.folderAct === 'submit-acoustid') triggerSubmitAcoustId({ folders: [f.folderPath] }, f.primaryAlbum || folderDisplayName(f), folderAct);
             else runAction(folderAct.dataset.folderAct, { folders: [f.folderPath] });
             return;
         }
@@ -1233,6 +1286,7 @@
             const r = items[Number(act.dataset.i)];
             if (act.dataset.act === 'detail') openDetail(r);
             else if (act.dataset.act === 'enrich-credits') triggerEnrichCredits({ filePath: r.filePath }, r.title || r.fileName);
+            else if (act.dataset.act === 'submit-acoustid') triggerSubmitAcoustId({ paths: [r.filePath] }, r.title || r.fileName, act);
             else runAction(act.dataset.act, { paths: [r.filePath] });
             return;
         }
@@ -1254,7 +1308,7 @@
     }
 
     function clearFilters() {
-        state.q = ''; state.album = ''; state.status = 'ALL'; state.missingMbCredits = false;
+        state.q = ''; state.album = ''; state.status = 'ALL'; state.missingMbCredits = false; state.missingAcoustId = false;
         resetAndLoad();
     }
 
@@ -1276,10 +1330,52 @@
         }
     }
 
+    async function triggerSubmitAcoustId(payload, label, triggerBtn) {
+        const lines = [
+            ['', T('records.acoustid.confirm.step1')],
+            ['', T('records.acoustid.confirm.step2')]
+        ];
+        if (!acoustIdUserKeySet) {
+            lines.push(['warn', T('records.acoustid.confirm.no.user.key')]);
+        }
+        const subtitle = label ? `<div class="dialog-subtitle" style="margin-bottom:10px;">${esc(label)}</div>` : '';
+        const body = `${subtitle}
+            <ul class="confirm-list">${lines.map(([cls, text]) => `<li class="${cls}">${esc(text)}</li>`).join('')}</ul>
+            <div class="confirm-note">${esc(T('records.acoustid.confirm.note'))}</div>`;
+        const ok = await ask(T('records.acoustid.confirm.title'), body, T('records.acoustid.action.submit.ok'), false);
+        if (!ok) return;
+
+        if (triggerBtn) triggerBtn.disabled = true;
+        toast(T('records.acoustid.submitting'));
+        try {
+            const res = await api('/api/records/submit-acoustid', {
+                method: 'POST',
+                body: JSON.stringify(payload || {})
+            });
+            const submitted = Number(res.submittedCount || 0);
+            const skipped = Number(res.skippedCount || 0);
+            toast(skipped > 0
+                ? TF('records.acoustid.toast.ok.skipped', submitted, skipped)
+                : TF('records.acoustid.toast.ok', submitted));
+            closeDetail();
+            clearSelection(false);
+            load();
+        } catch (e) {
+            toast(TF('records.action.failed', e.message));
+        } finally {
+            if (triggerBtn) triggerBtn.disabled = false;
+        }
+    }
+
     function bulk(kind) {
         const payload = allMatching
             ? { filter: filterObject() }
             : (isFolderView() ? { folders: [...selected.keys()] } : { paths: [...selected.keys()] });
+        if (kind === 'submit-acoustid') {
+            const label = document.getElementById('bulkText').textContent || '';
+            triggerSubmitAcoustId(payload, label);
+            return;
+        }
         runAction(kind, payload);
     }
 
@@ -1401,6 +1497,15 @@
                 add(T('records.mb.field.credits'), `<span class="badge mb-ok">${esc(T('records.mb.complete.badge'))}</span>`);
             }
         }
+        if (r.status === 'SUCCESS' && r.acoustIdMissing !== null && r.acoustIdMissing !== undefined) {
+            if (r.acoustIdMissing === true) {
+                add(T('records.acoustid.field.status'),
+                    `<span class="badge acoustid-missing">${esc(T('records.acoustid.missing.file.badge'))}</span>` +
+                    `<button type="button" class="btn soft sm" style="margin-left:8px;" id="detailSubmitAcoustIdBtn">${esc(T('records.acoustid.action.submit.file'))}</button>`);
+            } else {
+                add(T('records.acoustid.field.status'), `<span class="badge mb-ok">${esc(T('records.acoustid.present.badge'))}</span>`);
+            }
+        }
 
         document.getElementById('detailBody').innerHTML = `
             <div class="detail-head">
@@ -1423,6 +1528,15 @@
                 if (rec) {
                     closeDetail();
                     triggerEnrichCredits({ filePath: rec.filePath }, rec.title || rec.fileName);
+                }
+            });
+        }
+        const submitAcoustIdBtn = document.getElementById('detailSubmitAcoustIdBtn');
+        if (submitAcoustIdBtn) {
+            submitAcoustIdBtn.addEventListener('click', () => {
+                const rec = detailRecord;
+                if (rec) {
+                    triggerSubmitAcoustId({ paths: [rec.filePath] }, rec.title || rec.fileName, submitAcoustIdBtn);
                 }
             });
         }

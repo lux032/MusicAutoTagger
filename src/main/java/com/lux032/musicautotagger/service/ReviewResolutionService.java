@@ -830,7 +830,7 @@ public class ReviewResolutionService {
                     recoveryService.recordRecoveredArchiveFile(
                         source, fallbackIsolated, sourceType, null, target,
                         rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId,
-                        rec.mbReleaseId, rec.mbMissingCredits);
+                        rec.mbReleaseId, rec.mbMissingCredits, rec.acoustIdMissing);
                 } else {
                     List<String> del = source.toPath().toAbsolutePath().normalize()
                         .equals(target.toPath().toAbsolutePath().normalize())
@@ -838,7 +838,7 @@ public class ReviewResolutionService {
                     reprocessMigrations.add(new ProcessedFileLogger.RecordMigration(
                         target, rec.recordingId, rec.artist, rec.title, rec.album, rec.releaseGroupId,
                         target.getAbsolutePath(), null, del, List.of(),
-                        rec.mbReleaseId, rec.mbMissingCredits));
+                        rec.mbReleaseId, rec.mbMissingCredits, rec.acoustIdMissing));
                 }
             }
             if (!reprocessMigrations.isEmpty() && !processedLogger.applyRecordMigrationsAtomically(reprocessMigrations)) {
