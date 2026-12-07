@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.lux032.musicautotagger.model.MbContributionItem;
 import com.lux032.musicautotagger.service.MusicBrainzContributionService;
+import com.lux032.musicautotagger.service.MusicBrainzPreSubmitValidator;
 import com.lux032.musicautotagger.service.MusicBrainzReleaseBackfillService;
 import com.lux032.musicautotagger.service.MusicBrainzSeedBuilder;
 import jakarta.servlet.http.HttpServlet;
@@ -396,10 +397,14 @@ public class MbContributionServlet extends HttpServlet {
         }
 
         String country = presentStrictString(body, "country");
-        if (country != null && !country.isBlank() && !country.trim().matches("^[A-Za-z]{2}$")) {
+        if (country != null && !country.isBlank()
+                && !MusicBrainzPreSubmitValidator.isValidMusicBrainzCountryCode(country)) {
             throw new MusicBrainzReleaseBackfillService.BackfillException(400, "mb.contribution.draft.country.invalid",
-                "发行地区代码必须为两位 ISO 国家码（如 JP / XW）");
+                "发行地区代码无效（须为受支持的 ISO 3166-1 两位国家码或 MusicBrainz 特殊区域码如 JP / XW / XE）");
         }
+
+        Map<String, String> labelMbidOverrides = parseOptionalStringMap(body, "labelMbidOverrides");
+        Map<String, String> trackRecordingOverrides = parseOptionalStringMap(body, "trackRecordingOverrides");
 
         return new MusicBrainzContributionService.DraftPatch(
             presentStrictString(body, "title"),
@@ -414,8 +419,37 @@ public class MbContributionServlet extends HttpServlet {
             presentStrictString(body, "barcode"),
             presentStrictString(body, "language"),
             presentStrictString(body, "script"),
-            includedUrls
+            includedUrls,
+            labelMbidOverrides,
+            trackRecordingOverrides
         );
+    }
+
+    private static Map<String, String> parseOptionalStringMap(Map<String, Object> body, String key)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        if (!body.containsKey(key) || body.get(key) == null) {
+            return null;
+        }
+        Object raw = body.get(key);
+        if (!(raw instanceof Map<?, ?> m)) {
+            throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", key + " 必须为对象");
+        }
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> e : m.entrySet()) {
+            if (e.getKey() == null) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", key + " 键不能为空");
+            }
+            String k = String.valueOf(e.getKey());
+            Object v = e.getValue();
+            if (v == null) {
+                out.put(k, "");
+            } else if (v instanceof String s) {
+                out.put(k, s);
+            } else {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", key + " 值必须为字符串");
+            }
+        }
+        return out;
     }
 
     private static String presentStrictString(Map<String, Object> body, String key)

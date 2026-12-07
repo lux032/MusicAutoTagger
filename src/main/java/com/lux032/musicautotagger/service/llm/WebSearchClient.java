@@ -66,18 +66,24 @@ public interface WebSearchClient {
 
     // ==================== URL 规范化 ====================
 
-    Set<String> TRACKING_QUERY_KEYS = Set.of("fbclid", "gclid", "uo");
+    Set<String> TRACKING_QUERY_KEYS = Set.of("fbclid", "gclid", "uo", "yclid", "msclkid", "mc_cid", "mc_eid", "_gl");
 
     /**
      * 规范化 HTTP(S) URL 以便准确比对检索池与模型引用的 source_urls：
-     * 仅接受 http/https，统一小写 scheme/host、去掉 www.、忽略默认 80/443 端口、去尾斜杠、
-     * 剔除 utm_* / fbclid / gclid / uo 追踪参数并对剩余查询参数按键名稳定排序（保留重复同名参数原顺序与原始编码）。
+     * 仅接受 http/https，先安全解包已知同源跳转链接（如 mora.jp/env?returnUrl=...），
+     * 统一小写 scheme/host、去掉 www.、忽略默认 80/443 端口、去尾斜杠、
+     * 剔除 utm_* / fbclid / gclid / uo 等追踪参数并对剩余查询参数按键名稳定排序（保留重复同名参数原顺序与原始编码）。
      */
     static String canonicalizeUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {
             return "";
         }
         String trimmed = rawUrl.trim();
+        String unwrapped = com.lux032.musicautotagger.service.MusicBrainzUrlNormalizer.unwrapKnownRedirectUrl(trimmed);
+        if (unwrapped == null || unwrapped.isBlank()) {
+            return "";
+        }
+        trimmed = unwrapped;
         try {
             URI uri = URI.create(trimmed);
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
@@ -114,12 +120,17 @@ public interface WebSearchClient {
         }
     }
 
-    /** 仅剔除 utm_* / fbclid / gclid / uo 等追踪参数，完整保留其余参数的原始顺序与字节编码（不破坏签名 URL）。 */
+    /** 安全解包已知同源平台跳转并剔除 utm_* / fbclid / gclid / uo 等追踪参数，完整保留其余参数的原始顺序与字节编码（不破坏签名 URL）；若为被拒绝的非法跳转包装链接则返回空串。 */
     static String stripTrackingParams(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {
             return rawUrl;
         }
         String trimmed = rawUrl.trim();
+        String unwrapped = com.lux032.musicautotagger.service.MusicBrainzUrlNormalizer.unwrapKnownRedirectUrl(trimmed);
+        if (unwrapped == null || unwrapped.isBlank()) {
+            return "";
+        }
+        trimmed = unwrapped;
         int qIdx = trimmed.indexOf('?');
         if (qIdx < 0) {
             return trimmed;

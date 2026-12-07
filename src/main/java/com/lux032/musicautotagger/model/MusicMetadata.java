@@ -37,6 +37,7 @@ public class MusicMetadata {
     private String barcode;
     private String catalogNumber;
     private String recordLabel;
+    private String isrc;
     private String discTotal;
     private String trackTotal;
     /** 专辑已锁定或明确未确定时，先删除所有专辑级标签，再写入当前非空值。 */
@@ -144,6 +145,7 @@ public class MusicMetadata {
         copy.barcode = barcode;
         copy.catalogNumber = catalogNumber;
         copy.recordLabel = recordLabel;
+        copy.isrc = isrc;
         copy.discTotal = discTotal;
         copy.trackTotal = trackTotal;
         copy.clearAlbumLevelTags = clearAlbumLevelTags;

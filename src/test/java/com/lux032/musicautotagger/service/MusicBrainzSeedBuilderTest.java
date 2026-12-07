@@ -122,10 +122,13 @@ class MusicBrainzSeedBuilderTest {
         assertEquals("215000", map.get("mediums.0.track.1.length"));
         assertFalse(payload.warnings().isEmpty(), "本地缺轨时应给用户提示");
 
-        // 仅输出安全可信来源 URL
-        assertEquals("https://music.apple.com/jp/album/beyond/123", map.get("urls.0.url"));
+        // 仅输出安全可信来源 URL，按 MusicBrainz 官方规则规范化并附带经核验的 link_type
+        assertEquals("https://music.apple.com/jp/album/123", map.get("urls.0.url"));
+        assertEquals(String.valueOf(MusicBrainzUrlNormalizer.LINK_TYPE_STREAMING), map.get("urls.0.link_type"));
         assertNull(map.get("urls.1.url"));
-        assertTrue(map.get("edit_note").contains("https://music.apple.com/jp/album/beyond/123"));
+        assertTrue(map.get("edit_note").contains("https://music.apple.com/jp/album/123"));
+        assertFalse(map.get("edit_note").contains("reviewed by editor before submission"),
+            "未人工审阅前 Edit Note 不得声称已由编辑审阅");
 
         // 切换为新建 RG 后应省略 release_group 并携带 type，且 Case B 仍保留版本消歧
         item.setUseExistingReleaseGroup(false);
@@ -243,18 +246,25 @@ class MusicBrainzSeedBuilderTest {
         store11.setUrl("https://music.amazon.co.jp/albums/B0HR9LNDSZ");
         store11.setReliability("HIGH");
         manySources.add(store11);
-        MbContributionItem.SourceUrlEntry yt = new MbContributionItem.SourceUrlEntry();
-        yt.setUrl("https://youtu.be/dQw4w9WgXcQ");
-        yt.setReliability("MEDIUM");
-        manySources.add(yt);
+        MbContributionItem.SourceUrlEntry ytPlaylist = new MbContributionItem.SourceUrlEntry();
+        ytPlaylist.setUrl("https://music.youtube.com/playlist?list=OLAK5uy_k1234567890");
+        ytPlaylist.setReliability("MEDIUM");
+        manySources.add(ytPlaylist);
+        MbContributionItem.SourceUrlEntry ytSingleVideo = new MbContributionItem.SourceUrlEntry();
+        ytSingleVideo.setUrl("https://youtu.be/dQw4w9WgXcQ");
+        ytSingleVideo.setReliability("MEDIUM");
+        manySources.add(ytSingleVideo);
         draft.setSourceUrls(manySources);
 
         MusicBrainzSeedBuilder.SeedPayload quotaPayload = MusicBrainzSeedBuilder.build(item);
         Map<String, String> quotaMap = new LinkedHashMap<>();
         quotaPayload.fields().forEach(f -> quotaMap.put(f.name(), f.value()));
         assertEquals("https://music.amazon.co.jp/albums/B0HR9LNDSZ", quotaMap.get("urls.0.url"));
-        assertEquals("https://youtu.be/dQw4w9WgXcQ", quotaMap.get("urls.1.url"));
-        assertNull(quotaMap.get("urls.2.url"));
+        assertEquals(String.valueOf(MusicBrainzUrlNormalizer.LINK_TYPE_STREAMING), quotaMap.get("urls.0.link_type"));
+        assertEquals("https://music.youtube.com/playlist?list=OLAK5uy_k1234567890", quotaMap.get("urls.1.url"));
+        assertEquals(String.valueOf(MusicBrainzUrlNormalizer.LINK_TYPE_FREE_STREAMING), quotaMap.get("urls.1.link_type"));
+        assertNull(quotaMap.get("urls.2.url"), "YouTube 单视频链接不自动写入 Release urls.*");
+        assertTrue(quotaMap.get("edit_note").contains("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
         assertTrue(quotaMap.get("edit_note").contains("https://uta-net.com/song/400001"));
         assertTrue(quotaMap.get("edit_note").contains("https://music.amazon.co.jp/albums/B0HR9LNDSZ"));
 

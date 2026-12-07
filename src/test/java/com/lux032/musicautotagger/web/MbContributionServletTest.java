@@ -145,6 +145,26 @@ class MbContributionServletTest {
             public List<ReleaseGroupSearchHit> searchReleaseGroups(String title, String artistName, String artistMbid, int limit) {
                 return List.of();
             }
+
+            @Override
+            public Optional<LabelMatch> getLabelById(String rawMbid) {
+                if ("22222222-2222-4222-8222-222222222222".equalsIgnoreCase(rawMbid)) {
+                    return Optional.of(new LabelMatch(
+                        "22222222-2222-4222-8222-222222222222", "ANYCOLOR Inc.", "ANYCOLOR Inc.",
+                        "Original Production", "JP", null, null, 100, List.of()));
+                }
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<RecordingSearchHit> getRecordingSummaryById(String rawMbid) {
+                if ("33333333-3333-4333-8333-333333333333".equalsIgnoreCase(rawMbid)) {
+                    return Optional.of(new RecordingSearchHit(
+                        "33333333-3333-4333-8333-333333333333", "VAMPY", 2000L, null, false,
+                        "HIMEHINA", List.of("HIMEHINA"), List.of(), List.of(), "2026-11-27", List.of(), 100));
+                }
+                return Optional.empty();
+            }
         };
 
         AudioFingerprintService stubFp = new AudioFingerprintService(cfg) {
@@ -291,6 +311,37 @@ class MbContributionServletTest {
                         .header("X-CSRF-Token", csrf)
                         .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"releaseDate\":\"2026-02-31\"}")).build(),
                     HttpResponse.BodyHandlers.ofString()).statusCode());
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"labelMbidOverrides\":{\"ANYCOLOR, Inc.\":\"bad-uuid\"}}")).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"trackRecordingOverrides\":{\"1:1\":\"bad-uuid\"}}")).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+                // 非法地区码 ZZ、不存在曲目位 1:99、及远端不存在的自定义 Label/Recording UUID 均必须返回 400
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"country\":\"ZZ\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"trackRecordingOverrides\":{\"1:99\":\"33333333-3333-4333-8333-333333333333\"}}")).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"labelMbidOverrides\":{\"ANYCOLOR, Inc.\":\"99999999-9999-4999-8999-999999999999\"}}")).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+                assertEquals(400, http.send(
+                    HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
+                        .header("X-CSRF-Token", csrf)
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"id\":\"contrib-1\",\"trackRecordingOverrides\":{\"1:1\":\"99999999-9999-4999-8999-999999999999\"}}")).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
 
                 HttpResponse<String> updResp = http.send(
                     HttpRequest.newBuilder(URI.create(base + "/api/mb-contributions/update-draft"))
@@ -298,13 +349,19 @@ class MbContributionServletTest {
                         .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(Map.of(
                             "id", "contrib-1",
                             "barcode", "4580000000001",
-                            "country", "JP"
+                            "country", "JP",
+                            "label", "ANYCOLOR, Inc.",
+                            "labelMbidOverrides", Map.of("ANYCOLOR, Inc.", "https://musicbrainz.org/label/22222222-2222-4222-8222-222222222222"),
+                            "trackRecordingOverrides", Map.of("1:1", "33333333-3333-4333-8333-333333333333")
                         )))).build(),
                     HttpResponse.BodyHandlers.ofString());
                 assertEquals(200, updResp.statusCode());
                 JsonObject updJson = gson.fromJson(updResp.body(), JsonObject.class);
                 assertTrue(updJson.getAsJsonObject("seedPayload").get("seedable").getAsBoolean());
+                assertNotNull(updJson.getAsJsonObject("seedPayload").getAsJsonObject("validation"));
                 assertTrue(updResp.body().contains("4580000000001"));
+                assertTrue(updResp.body().contains("22222222-2222-4222-8222-222222222222"));
+                assertTrue(updResp.body().contains("33333333-3333-4333-8333-333333333333"));
 
                 // 6. link-release 非法 UUID 返回 400；合法 URL 成功回填并返回 LINKED
                 HttpResponse<String> badLink = http.send(

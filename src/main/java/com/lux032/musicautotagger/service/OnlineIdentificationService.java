@@ -738,6 +738,12 @@ public class OnlineIdentificationService implements AutoCloseable {
           .append("NEVER apply album-level staff/producers to individual tracks unless explicitly credited per track; ")
           .append("for Instrumental/Off Vocal/Karaoke tracks, lyricists MUST be []; ")
           .append("for Remix/Latin/Acoustic/Live/Alternate versions, NEVER inherit the original version's arrangers and NEVER put Remixer/Producer/Mixing engineer into arrangers (mention them in notes instead); ")
+          .append("For release-level metadata (\"release_date\", \"country\", \"media_format\", \"barcode\", \"catalog_number\", \"label\", \"edition\"): ")
+          .append("strictly distinguish physical CD, digital download/streaming, and limited editions along with their distinct release dates; ")
+          .append("NEVER default \"country\" to \"JP\" merely because the artist is Japanese or a cited storefront is Japanese; ")
+          .append("NEVER set \"country\" to \"XW\" (Worldwide) based only on availability in two regions (e.g. JP and US); ")
+          .append("leave \"release_date\", \"country\", \"media_format\", \"barcode\", or \"catalog_number\" null/empty whenever reliable evidence is missing rather than guessing; ")
+          .append("distinguish the actual release label/imprint from copyright holder, distributor, or talent agency; ")
           .append("copy every source_urls and evidence[].url verbatim from actually searched/opened sources, with a concise verbatim quote (<=200 chars).");
     }
 
@@ -820,7 +826,10 @@ public class OnlineIdentificationService implements AutoCloseable {
         c.setTitle(str(o,"title"));c.setArtist(str(o,"artist"));c.setAlbumArtist(str(o,"album_artist"));
         c.setArtists(new ArrayList<>(resolveStructuredArtists(c.getArtist(), strList(o, "artists"), List.of(), null)));
         c.setAlbumArtists(new ArrayList<>(resolveStructuredArtists(c.getAlbumArtist(), strList(o, "album_artists"), c.getArtists(), c.getArtist())));
-        c.setReleaseDate(str(o,"release_date"));c.setEdition(str(o,"edition"));c.setCountry(str(o,"country"));c.setLabel(str(o,"label"));
+        String rawReleaseDate = str(o, "release_date");
+        String normReleaseDate = MusicBrainzSeedBuilder.normalizeReleaseDate(rawReleaseDate);
+        c.setReleaseDate(normReleaseDate != null ? normReleaseDate : rawReleaseDate);
+        c.setEdition(str(o,"edition"));c.setCountry(str(o,"country"));c.setLabel(str(o,"label"));
         c.setCatalogNumber(str(o,"catalog_number"));
         c.setBarcode(str(o,"barcode"));
         c.setReleaseType(str(o,"release_type"));

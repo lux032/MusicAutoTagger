@@ -626,11 +626,93 @@
         return `<div class="banner-box primary"><strong>${esc(t('contrib.step1.caseC.title'))}</strong><div>${esc(t('contrib.step1.caseC.desc'))}</div></div>`;
     }
 
+    function renderValidationReport(seed) {
+        const v = seed && seed.validation;
+        if (!v || !Array.isArray(v.issues) || !v.issues.length) {
+            return '';
+        }
+        const blocking = Number(v.blockingCount || 0);
+        const warnings = Number(v.warningCount || 0);
+        const infos = Number(v.infoCount || 0);
+        const boxCls = blocking > 0 ? 'danger' : (warnings > 0 ? 'warn' : 'info');
+        const rows = v.issues.map(iss => {
+            const sev = String(iss.severity || 'INFO').toUpperCase();
+            const pillCls = sev === 'BLOCKING' ? 'danger' : (sev === 'WARNING' ? 'warn' : 'info');
+            return `<li style="margin:3px 0;display:flex;align-items:flex-start;gap:6px;"><span class="pill ${pillCls}" style="flex:0 0 auto;">${esc(sev)}</span><span>${esc(iss.message || '')}</span></li>`;
+        }).join('');
+        return `
+            <div class="banner-box ${boxCls}">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between;">
+                    <strong>${esc(t('contrib.validation.title'))}</strong>
+                    <div class="q-tags" style="margin:0;">
+                        ${blocking > 0 ? `<span class="pill danger">${esc(tf('contrib.validation.blocking', blocking))}</span>` : `<span class="pill ok">${esc(t('contrib.validation.pass'))}</span>`}
+                        ${warnings > 0 ? `<span class="pill warn">${esc(tf('contrib.validation.warning', warnings))}</span>` : ''}
+                        ${infos > 0 ? `<span class="pill info">${esc(tf('contrib.validation.info', infos))}</span>` : ''}
+                    </div>
+                </div>
+                ${blocking > 0 ? `<div style="font-size:12.5px;">${esc(t('contrib.validation.blocked.hint'))}</div>` : ''}
+                <ul style="list-style:none;margin:0;padding:0;font-size:12.5px;">${rows}</ul>
+            </div>`;
+    }
+
+    function splitCompositeLabelsClient(rawLabel) {
+        if (!rawLabel || typeof rawLabel !== 'string') return [];
+        const parts = rawLabel.trim().split(/\s+[/|]\s+/);
+        const out = [];
+        const seen = new Set();
+        for (const p of parts) {
+            const clean = p.trim();
+            if (clean && !seen.has(clean.toLowerCase())) {
+                seen.add(clean.toLowerCase());
+                out.push(clean);
+                if (out.length >= 5) break;
+            }
+        }
+        return out;
+    }
+
+    function normalizeLabelKeyClient(s) {
+        return String(s || '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g, ' ').trim();
+    }
+
+    function mergeLabelRowsForDisplay(rawLabel, labelRes) {
+        const list = Array.isArray(labelRes) ? labelRes : [];
+        const byKey = new Map();
+        for (const lr of list) {
+            if (lr && lr.rawName) {
+                const k = normalizeLabelKeyClient(lr.rawName);
+                if (k && !byKey.has(k)) byKey.set(k, lr);
+            }
+        }
+        const rows = [];
+        const used = new Set();
+        for (const name of splitCompositeLabelsClient(rawLabel)) {
+            const k = normalizeLabelKeyClient(name);
+            used.add(k);
+            const found = byKey.get(k);
+            if (found) {
+                rows.push(found);
+            } else {
+                rows.push({ rawName: name, status: 'SKIPPED', selectedMbid: null, canonicalName: null, candidates: [] });
+            }
+        }
+        for (const lr of list) {
+            if (!lr || !lr.rawName) continue;
+            const k = normalizeLabelKeyClient(lr.rawName);
+            if (!used.has(k)) {
+                used.add(k);
+                rows.push(lr);
+            }
+        }
+        return rows;
+    }
+
     function renderDraftEditor(item) {
         const d = item.draft || {};
         const sources = Array.isArray(d.sourceUrls) ? d.sourceUrls : [];
         const tracks = Array.isArray(d.tracks) ? d.tracks : [];
         const mbids = d.entityMbids ? Object.values(d.entityMbids) : [];
+        const labelRes = mergeLabelRowsForDisplay(d.label, d.labelResolutions);
 
         return `
             <details class="draft-details">
@@ -649,6 +731,46 @@
                         <div class="field-cell"><label for="dfLanguage">${esc(t('contrib.field.language'))}</label><input id="dfLanguage" type="text" value="${esc(d.language || '')}" placeholder="jpn / eng"></div>
                         <div class="field-cell"><label for="dfScript">${esc(t('contrib.field.script'))}</label><input id="dfScript" type="text" value="${esc(d.script || '')}" placeholder="Jpan / Latn"></div>
                     </div>
+
+                    ${labelRes.length ? `
+                        <div>
+                            <div class="hint-text" style="font-weight:600;margin-bottom:6px;">${esc(t('contrib.step1.labels.head'))}</div>
+                            <div class="ce-mbid-list">
+                                ${labelRes.map(lr => {
+                                    const st = lr.status || 'NOT_FOUND';
+                                    const stCls = st === 'RESOLVED' ? 'ok' : (st === 'AMBIGUOUS' ? 'warn' : '');
+                                    const href = lr.selectedMbid ? ('https://musicbrainz.org/label/' + encodeURIComponent(lr.selectedMbid)) : null;
+                                    const cands = Array.isArray(lr.candidates) ? lr.candidates : [];
+                                    return `
+                                        <div class="ce-mbid-row">
+                                            <div class="ce-mbid-top">
+                                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                                    <strong>${esc(lr.rawName || '')}</strong>
+                                                    <span class="pill ${stCls}">${esc(t('contrib.label.status.' + st, st))}</span>
+                                                    ${href ? `<a class="mono" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(lr.canonicalName || lr.selectedMbid)}${lr.type ? ' [' + esc(lr.type) + ']' : ''}</a>` : ''}
+                                                </div>
+                                                ${lr.selectedMbid ? `<button type="button" class="btn plain sm btn-label-unbind" data-label="${esc(lr.rawName || '')}" style="height:24px;padding:0 8px;font-size:11.5px;">${esc(t('contrib.label.unbind'))}</button>` : ''}
+                                            </div>
+                                            ${lr.roleWarning ? `<div class="hint-text" style="color:var(--warn);">${esc(lr.roleWarning)}</div>` : ''}
+                                            ${cands.length ? `
+                                                <div class="ce-mbid-cands">
+                                                    ${cands.slice(0, 5).map(c => `
+                                                        <button type="button" class="ce-cand-btn btn-label-pick${lr.selectedMbid && c.mbid && lr.selectedMbid.toLowerCase() === c.mbid.toLowerCase() ? ' selected' : ''}"
+                                                            data-label="${esc(lr.rawName || '')}" data-mbid="${esc(c.mbid || '')}">
+                                                            <span>${esc(c.name || c.mbid)}</span>
+                                                            ${c.type ? `<span class="pill">${esc(c.type)}</span>` : ''}
+                                                            ${c.country ? `<span class="pill">${esc(c.country)}</span>` : ''}
+                                                            ${c.disambiguation ? `<span style="color:var(--text-mute);font-size:11px;">(${esc(c.disambiguation)})</span>` : ''}
+                                                        </button>
+                                                    `).join('')}
+                                                </div>` : ''}
+                                            <div class="inline-form">
+                                                <input type="text" class="df-label-mbid-input" data-label="${esc(lr.rawName || '')}" data-orig-mbid="${esc(lr.selectedMbid || '')}" value="${esc(lr.selectedMbid || '')}" placeholder="${esc(t('contrib.label.mbid.placeholder'))}">
+                                            </div>
+                                        </div>`;
+                                }).join('')}
+                            </div>
+                        </div>` : ''}
 
                     ${mbids.length ? `
                         <div>
@@ -684,17 +806,37 @@
                                         <th>${esc(t('contrib.track.col.title'))}</th>
                                         <th>${esc(t('contrib.track.col.artist'))}</th>
                                         <th>${esc(t('contrib.track.col.duration'))}</th>
+                                        <th>${esc(t('contrib.track.col.recording'))}</th>
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    ${tracks.map(tr => `
+                                    ${tracks.map(tr => {
+                                        const posKey = (tr.discNo || 1) + ':' + (tr.trackNo || 0);
+                                        const recHref = tr.existingRecordingId ? ('https://musicbrainz.org/recording/' + encodeURIComponent(tr.existingRecordingId)) : null;
+                                        const recCands = Array.isArray(tr.recordingCandidates) ? tr.recordingCandidates : [];
+                                        const isManualNew = tr.recordingResolutionStatus === 'MANUAL_NEW';
+                                        const manualRecInput = `<div style="display:flex;align-items:center;gap:4px;margin-top:4px;"><input type="text" class="df-rec-mbid-input" data-pos="${esc(posKey)}" placeholder="${esc(t('contrib.recording.mbid.placeholder'))}" style="height:22px;font-size:11px;padding:0 6px;min-width:170px;flex:1;"><button type="button" class="btn ghost sm btn-rec-bind" data-pos="${esc(posKey)}" style="height:22px;padding:0 6px;font-size:11px;">${esc(t('contrib.recording.bind'))}</button></div>`;
+                                        let recCell = `<div><span class="pill">${esc(isManualNew ? t('contrib.recording.manualNew') : t('contrib.recording.new'))}</span>${manualRecInput}</div>`;
+                                        if (recHref) {
+                                            recCell = `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><a class="pill ok mono" href="${esc(recHref)}" target="_blank" rel="noopener noreferrer">${esc(tr.existingRecordingSource || 'MBID')}</a><button type="button" class="btn plain sm btn-rec-unbind" data-pos="${esc(posKey)}" style="height:22px;padding:0 6px;font-size:11px;">${esc(t('contrib.recording.unbind'))}</button></div>`;
+                                        } else if (recCands.length) {
+                                            recCell = `<div style="display:flex;flex-direction:column;gap:4px;">${isManualNew ? `<span class="pill" style="align-self:flex-start;">${esc(t('contrib.recording.manualNew'))}</span>` : ''}${recCands.map(rc => `
+                                                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;">
+                                                    <a href="https://musicbrainz.org/recording/${encodeURIComponent(rc.recordingId || '')}" target="_blank" rel="noopener noreferrer">${esc(rc.title || rc.recordingId)}</a>
+                                                    ${rc.firstReleaseDate ? `<span class="pill">${esc(rc.firstReleaseDate)}</span>` : ''}
+                                                    <span style="color:var(--text-mute);">${esc(rc.reason || '')}</span>
+                                                    <button type="button" class="btn ghost sm btn-rec-pick" data-pos="${esc(posKey)}" data-rec="${esc(rc.recordingId || '')}" style="height:22px;padding:0 6px;font-size:11px;">${esc(t('contrib.recording.use'))}</button>
+                                                </div>`).join('')}${manualRecInput}</div>`;
+                                        }
+                                        return `
                                         <tr>
                                             <td class="mono">${esc((tr.discNo || 1) + '-' + (tr.trackNo || 0))}</td>
                                             <td>${esc(tr.title || '')}</td>
                                             <td>${esc(tr.artist || '')}</td>
                                             <td class="mono">${esc(formatMs(tr.durationMs))} <span class="pill">${esc(t('contrib.dur.' + (tr.durationSource || 'UNKNOWN'), tr.durationSource || ''))}</span></td>
-                                        </tr>
-                                    `).join('')}
+                                            <td>${recCell}</td>
+                                        </tr>`;
+                                    }).join('')}
                                 </tbody>
                             </table>
                         </div>
@@ -1386,6 +1528,7 @@
                         <div class="step-title">${esc(t('contrib.step1.title'))}</div>
                     </div>
                     ${renderStep1Banner(item)}
+                    ${renderValidationReport(seed)}
                     ${renderDraftEditor(item)}
                     ${seed.seedable ? `
                         <div class="action-row">
@@ -1501,6 +1644,15 @@
         document.querySelectorAll('.df-source-chk').forEach(chk => {
             if (chk.checked) includedSourceUrls.push(chk.value);
         });
+        const labelMbidOverrides = {};
+        document.querySelectorAll('.df-label-mbid-input').forEach(inp => {
+            const name = inp.getAttribute('data-label');
+            const orig = (inp.getAttribute('data-orig-mbid') || '').trim();
+            const cur = inp.value == null ? '' : inp.value.trim();
+            if (name && cur !== orig) {
+                labelMbidOverrides[name] = cur;
+            }
+        });
         const useRgEl = document.getElementById('chkUseExistingRg');
         const patch = {
             id: itemId,
@@ -1517,6 +1669,9 @@
             script: document.getElementById('dfScript').value,
             includedSourceUrls
         };
+        if (Object.keys(labelMbidOverrides).length > 0) {
+            patch.labelMbidOverrides = labelMbidOverrides;
+        }
         if (useRgEl) {
             patch.useExistingReleaseGroup = !!useRgEl.checked;
         }
@@ -1600,6 +1755,96 @@
         if (seedBtn) {
             seedBtn.addEventListener('click', () => openMusicBrainzSeedForm(state.detail.seedPayload));
         }
+
+        document.querySelectorAll('.btn-label-pick').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const labelName = btn.getAttribute('data-label');
+                const mbid = btn.getAttribute('data-mbid');
+                if (!labelName || !mbid) return;
+                try {
+                    const data = await api('/api/mb-contributions/update-draft', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId, labelMbidOverrides: { [labelName]: mbid } })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    toast(t('contrib.toast.draft.saved'));
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            });
+        });
+
+        document.querySelectorAll('.btn-label-unbind').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const labelName = btn.getAttribute('data-label');
+                if (!labelName) return;
+                try {
+                    const data = await api('/api/mb-contributions/update-draft', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId, labelMbidOverrides: { [labelName]: '' } })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    toast(t('contrib.toast.draft.saved'));
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            });
+        });
+
+        document.querySelectorAll('.btn-rec-pick').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const pos = btn.getAttribute('data-pos');
+                const rec = btn.getAttribute('data-rec');
+                if (!pos || !rec) return;
+                try {
+                    const data = await api('/api/mb-contributions/update-draft', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId, trackRecordingOverrides: { [pos]: rec } })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    toast(t('contrib.toast.draft.saved'));
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            });
+        });
+
+        document.querySelectorAll('.btn-rec-bind').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const pos = btn.getAttribute('data-pos');
+                if (!pos) return;
+                const inp = document.querySelector(`.df-rec-mbid-input[data-pos="${CSS.escape(pos)}"]`);
+                const rec = inp && inp.value != null ? inp.value.trim() : '';
+                if (!rec) return;
+                try {
+                    const data = await api('/api/mb-contributions/update-draft', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId, trackRecordingOverrides: { [pos]: rec } })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    toast(t('contrib.toast.draft.saved'));
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            });
+        });
+
+        document.querySelectorAll('.btn-rec-unbind').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const pos = btn.getAttribute('data-pos');
+                if (!pos) return;
+                try {
+                    const data = await api('/api/mb-contributions/update-draft', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: itemId, trackRecordingOverrides: { [pos]: '' } })
+                    });
+                    applyMutationIfStillSelected(itemId, data);
+                    toast(t('contrib.toast.draft.saved'));
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            });
+        });
 
         const linkMatchedBtn = document.getElementById('btnLinkMatched');
         if (linkMatchedBtn) {

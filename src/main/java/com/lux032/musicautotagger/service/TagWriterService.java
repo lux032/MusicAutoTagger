@@ -1483,6 +1483,12 @@ public class TagWriterService {
                 log.debug("读取 Record Label 失败: {}", e.getMessage());
             }
             try {
+                String isrc = tag.getFirst(FieldKey.ISRC);
+                if (isrc != null && !isrc.isBlank()) metadata.setIsrc(isrc.trim());
+            } catch (Exception e) {
+                log.debug("读取 ISRC 失败: {}", e.getMessage());
+            }
+            try {
                 metadata.setArtistId(readJoinedTagValues(tag, FieldKey.MUSICBRAINZ_ARTISTID));
             } catch (Exception e) {
                 log.debug("读取 MusicBrainz Artist ID 失败: {}", e.getMessage());

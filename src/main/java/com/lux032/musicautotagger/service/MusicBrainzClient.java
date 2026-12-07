@@ -392,6 +392,71 @@ public class MusicBrainzClient {
         int score
     ) { }
 
+    /** MusicBrainz Label 检索结果（用于回馈前厂牌实体匹配与去重）。 */
+    public record LabelMatch(
+        String mbid,
+        String name,
+        String sortName,
+        String type,
+        String country,
+        String disambiguation,
+        Integer labelCode,
+        int score,
+        List<String> aliases
+    ) {
+        public LabelMatch {
+            aliases = aliases == null ? List.of() : List.copyOf(aliases);
+        }
+    }
+
+    /** MusicBrainz Recording 检索响应中附带的所属 Release 简要线索。 */
+    public record RecordingReleaseSummary(
+        String releaseId,
+        String title,
+        String date,
+        String country,
+        String status,
+        String primaryType
+    ) { }
+
+    /** MusicBrainz Recording 检索分页响应（携带 totalCount 以防止截断页误判唯一命中）。 */
+    public record RecordingSearchPage(
+        List<RecordingSearchHit> hits,
+        int totalCount
+    ) {
+        public RecordingSearchPage {
+            hits = hits == null ? List.of() : List.copyOf(hits);
+            totalCount = Math.max(totalCount, hits.size());
+        }
+
+        public boolean isTruncated() {
+            return totalCount > hits.size();
+        }
+    }
+
+    /** MusicBrainz Recording 检索结果（用于新建 Release 前的 Recording 去重预检）。 */
+    public record RecordingSearchHit(
+        String recordingId,
+        String title,
+        long lengthMs,
+        String disambiguation,
+        boolean video,
+        String artistDisplay,
+        List<String> artistNames,
+        List<String> artistMbids,
+        List<String> isrcs,
+        String firstReleaseDate,
+        List<RecordingReleaseSummary> releases,
+        int score
+    ) {
+        public RecordingSearchHit {
+            artistNames = artistNames == null ? List.of() : List.copyOf(artistNames);
+            artistMbids = artistMbids == null ? List.of() : List.copyOf(artistMbids);
+            isrcs = isrcs == null ? List.of() : List.copyOf(isrcs);
+            releases = releases == null ? List.of() : List.copyOf(releases);
+        }
+    }
+
     /** MusicBrainz 官方 Release 完整曲目详情（用于贴回 Release URL 后的权威回填）。 */
     public record ReleaseDetail(
         String releaseId,
@@ -706,6 +771,323 @@ public class MusicBrainzClient {
                 primaryType, List.copyOf(secondaryTypes), firstDate, score));
         }
         return hits;
+    }
+
+    /** 按单个厂牌名检索 MusicBrainz Label 实体（复用统一限流与重试策略）。 */
+    public List<LabelMatch> searchLabels(String queryName, int limit) throws IOException, InterruptedException {
+        if (queryName == null || queryName.isBlank()) {
+            return List.of();
+        }
+        return searchLabelsAny(List.of(queryName), limit);
+    }
+
+    /** 单次 Lucene OR 合并检索多个厂牌名称变体（如标点/公司后缀归一化变体），最多消耗 1 次外部 API 请求。 */
+    public List<LabelMatch> searchLabelsAny(List<String> queryNames, int limit)
+            throws IOException, InterruptedException {
+        if (queryNames == null || queryNames.isEmpty()) {
+            return List.of();
+        }
+        List<String> clauses = new ArrayList<>();
+        java.util.LinkedHashSet<String> seenEscaped = new java.util.LinkedHashSet<>();
+        for (String raw : queryNames) {
+            if (raw == null || raw.isBlank()) continue;
+            String escaped = escapeLucenePhrase(raw);
+            if (!escaped.isEmpty() && seenEscaped.add(escaped.toLowerCase(java.util.Locale.ROOT))) {
+                clauses.add("label:\"" + escaped + "\"");
+                clauses.add("alias:\"" + escaped + "\"");
+            }
+            if (seenEscaped.size() >= 4) {
+                break;
+            }
+        }
+        if (clauses.isEmpty()) {
+            return List.of();
+        }
+        int safeLimit = Math.max(1, Math.min(limit, 20));
+        String query = String.join(" OR ", clauses);
+        rateLimit();
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("cancelled");
+        }
+        String encoded = URLEncoder.encode(query, StandardCharsets.UTF_8);
+        String url = String.format("%s/label?query=%s&fmt=json&limit=%d",
+            config.getMusicBrainzApiUrl(), encoded, safeLimit);
+        try {
+            String response = executeRequest(url);
+            return parseLabelSearchResponse(response);
+        } catch (NonRetryableHttpException e) {
+            if (e.getStatusCode() == 404) {
+                return List.of();
+            }
+            throw e;
+        } catch (IOException e) {
+            if (e.getCause() instanceof InterruptedException ie || Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedException("cancelled");
+            }
+            throw e;
+        } catch (ParseException e) {
+            throw new IOException("解析 MusicBrainz Label 检索响应失败", e);
+        }
+    }
+
+    /** 按 MBID 核验单个 MusicBrainz Label 实体（用于人工自定义 Label MBID 校验，404 返回 empty）。 */
+    public java.util.Optional<LabelMatch> getLabelById(String rawMbid) throws IOException, InterruptedException {
+        String mbid = MusicBrainzArtistCache.normalizeValidMbid(rawMbid);
+        if (mbid == null) {
+            return java.util.Optional.empty();
+        }
+        rateLimit();
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("cancelled");
+        }
+        String url = String.format("%s/label/%s?fmt=json&inc=aliases", config.getMusicBrainzApiUrl(), mbid);
+        try {
+            String response = executeRequest(url);
+            if (response == null || response.isBlank()) {
+                return java.util.Optional.empty();
+            }
+            JsonNode lb = objectMapper.readTree(response);
+            return java.util.Optional.ofNullable(parseSingleLabelNode(lb, 100));
+        } catch (NonRetryableHttpException e) {
+            if (e.getStatusCode() == 404 || e.getStatusCode() == 400) {
+                return java.util.Optional.empty();
+            }
+            throw e;
+        } catch (IOException e) {
+            if (e.getCause() instanceof InterruptedException ie || Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedException("cancelled");
+            }
+            throw e;
+        } catch (ParseException e) {
+            throw new IOException("解析 MusicBrainz Label 详情响应失败", e);
+        }
+    }
+
+    /** 按 MBID 核验单个 MusicBrainz Recording 摘要（用于指纹候选与人工自定义 Recording MBID 校验，404 返回 empty）。 */
+    public java.util.Optional<RecordingSearchHit> getRecordingSummaryById(String rawMbid)
+            throws IOException, InterruptedException {
+        String mbid = MusicBrainzArtistCache.normalizeValidMbid(rawMbid);
+        if (mbid == null) {
+            return java.util.Optional.empty();
+        }
+        rateLimit();
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("cancelled");
+        }
+        String url = String.format("%s/recording/%s?fmt=json&inc=artists+isrcs+releases",
+            config.getMusicBrainzApiUrl(), mbid);
+        try {
+            String response = executeRequest(url);
+            if (response == null || response.isBlank()) {
+                return java.util.Optional.empty();
+            }
+            JsonNode rec = objectMapper.readTree(response);
+            return java.util.Optional.ofNullable(parseSingleRecordingNode(rec, 100));
+        } catch (NonRetryableHttpException e) {
+            if (e.getStatusCode() == 404 || e.getStatusCode() == 400) {
+                return java.util.Optional.empty();
+            }
+            throw e;
+        } catch (IOException e) {
+            if (e.getCause() instanceof InterruptedException ie || Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedException("cancelled");
+            }
+            throw e;
+        } catch (ParseException e) {
+            throw new IOException("解析 MusicBrainz Recording 摘要响应失败", e);
+        }
+    }
+
+    /** 按 ISRC 或「曲名 + 艺人（优先 Artist MBID）」检索 MusicBrainz Recording 候选（保留总命中数防止分页截断误判）。 */
+    public RecordingSearchPage searchRecordingsPage(String title, String artistName, String artistMbid,
+                                                    String isrc, int limit)
+            throws IOException, InterruptedException {
+        String cleanIsrc = normalizeIsrcCode(isrc);
+        String cleanTitle = title == null ? "" : escapeLucenePhrase(title);
+        if (cleanIsrc == null && cleanTitle.isEmpty()) {
+            return new RecordingSearchPage(List.of(), 0);
+        }
+        int safeLimit = Math.max(1, Math.min(limit, 15));
+        String validArtistMbid = MusicBrainzArtistCache.normalizeValidMbid(artistMbid);
+        StringBuilder q = new StringBuilder();
+        if (cleanIsrc != null) {
+            q.append("isrc:").append(cleanIsrc);
+            if (validArtistMbid != null) {
+                q.append(" AND arid:").append(validArtistMbid);
+            }
+        } else {
+            q.append("recording:\"").append(cleanTitle).append("\"");
+            if (validArtistMbid != null) {
+                q.append(" AND arid:").append(validArtistMbid);
+            } else if (artistName != null && !artistName.trim().isEmpty()
+                    && !AlbumArtistPolicy.VARIOUS_ARTISTS.equalsIgnoreCase(artistName.trim())) {
+                q.append(" AND artist:\"").append(escapeLucenePhrase(artistName.trim())).append("\"");
+            }
+        }
+        rateLimit();
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("cancelled");
+        }
+        String encoded = URLEncoder.encode(q.toString(), StandardCharsets.UTF_8);
+        String url = String.format("%s/recording?query=%s&fmt=json&limit=%d",
+            config.getMusicBrainzApiUrl(), encoded, safeLimit);
+        try {
+            String response = executeRequest(url);
+            return parseRecordingSearchPage(response);
+        } catch (NonRetryableHttpException e) {
+            if (e.getStatusCode() == 404) {
+                return new RecordingSearchPage(List.of(), 0);
+            }
+            throw e;
+        } catch (IOException e) {
+            if (e.getCause() instanceof InterruptedException ie || Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedException("cancelled");
+            }
+            throw e;
+        } catch (ParseException e) {
+            throw new IOException("解析 MusicBrainz Recording 检索响应失败", e);
+        }
+    }
+
+    /** 按 ISRC 或「曲名 + 艺人（优先 Artist MBID）」检索 MusicBrainz Recording 候选列表。 */
+    public List<RecordingSearchHit> searchRecordings(String title, String artistName, String artistMbid,
+                                                     String isrc, int limit)
+            throws IOException, InterruptedException {
+        return searchRecordingsPage(title, artistName, artistMbid, isrc, limit).hits();
+    }
+
+    /** 规范化 12 位标准 ISRC（移除连字符和空白并转大写；不合法返回 null）。 */
+    public static String normalizeIsrcCode(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String compact = raw.replaceAll("[\\s-]+", "").toUpperCase(java.util.Locale.ROOT);
+        return compact.matches("^[A-Z]{2}[A-Z0-9]{3}\\d{7}$") ? compact : null;
+    }
+
+    List<LabelMatch> parseLabelSearchResponse(String json) throws IOException {
+        List<LabelMatch> hits = new ArrayList<>();
+        if (json == null || json.isBlank()) {
+            return hits;
+        }
+        JsonNode root = objectMapper.readTree(json);
+        JsonNode labels = root.path("labels");
+        if (!labels.isArray()) {
+            return hits;
+        }
+        for (JsonNode lb : labels) {
+            LabelMatch parsed = parseSingleLabelNode(lb, lb.path("score").asInt(0));
+            if (parsed != null) {
+                hits.add(parsed);
+            }
+        }
+        return hits;
+    }
+
+    private LabelMatch parseSingleLabelNode(JsonNode lb, int defaultScore) {
+        if (lb == null || lb.isMissingNode()) return null;
+        String mbid = MusicBrainzArtistCache.normalizeValidMbid(lb.path("id").asText(null));
+        String name = blankToNull(lb.path("name").asText(null));
+        if (mbid == null || name == null) return null;
+        String sortName = blankToNull(lb.path("sort-name").asText(null));
+        String type = blankToNull(lb.path("type").asText(null));
+        String country = blankToNull(lb.path("country").asText(null));
+        String disambiguation = blankToNull(lb.path("disambiguation").asText(null));
+        Integer labelCode = lb.hasNonNull("label-code") && lb.path("label-code").isNumber()
+            ? lb.path("label-code").asInt() : null;
+        int score = lb.hasNonNull("score") ? lb.path("score").asInt(defaultScore) : defaultScore;
+        List<String> aliases = new ArrayList<>();
+        JsonNode aliasArr = lb.path("aliases");
+        if (aliasArr.isArray()) {
+            for (JsonNode a : aliasArr) {
+                String an = blankToNull(a.path("name").asText(null));
+                if (an != null && !aliases.contains(an)) {
+                    aliases.add(an);
+                }
+            }
+        }
+        return new LabelMatch(mbid, name, sortName, type, country, disambiguation, labelCode, score, aliases);
+    }
+
+    RecordingSearchPage parseRecordingSearchPage(String json) throws IOException {
+        List<RecordingSearchHit> hits = new ArrayList<>();
+        if (json == null || json.isBlank()) {
+            return new RecordingSearchPage(hits, 0);
+        }
+        JsonNode root = objectMapper.readTree(json);
+        int totalCount = root.path("count").asInt(0);
+        JsonNode recordings = root.path("recordings");
+        if (recordings.isArray()) {
+            for (JsonNode rec : recordings) {
+                RecordingSearchHit parsed = parseSingleRecordingNode(rec, rec.path("score").asInt(0));
+                if (parsed != null) {
+                    hits.add(parsed);
+                }
+            }
+        }
+        return new RecordingSearchPage(hits, Math.max(totalCount, hits.size()));
+    }
+
+    List<RecordingSearchHit> parseRecordingSearchResponse(String json) throws IOException {
+        return parseRecordingSearchPage(json).hits();
+    }
+
+    private RecordingSearchHit parseSingleRecordingNode(JsonNode rec, int defaultScore) {
+        if (rec == null || rec.isMissingNode()) return null;
+        String id = MusicBrainzArtistCache.normalizeValidMbid(rec.path("id").asText(null));
+        String title = blankToNull(rec.path("title").asText(null));
+        if (id == null || title == null) return null;
+        long lengthMs = rec.hasNonNull("length") ? rec.path("length").asLong(0L) : 0L;
+        String disambiguation = blankToNull(rec.path("disambiguation").asText(null));
+        boolean video = rec.path("video").asBoolean(false);
+        JsonNode credits = rec.path("artist-credit");
+        String artistDisplay = credits.isArray() && !credits.isEmpty()
+            ? albumArtistPolicy.resolveFromCredits(credits) : null;
+        List<String> artistNames = new ArrayList<>();
+        List<String> artistMbids = new ArrayList<>();
+        if (credits.isArray()) {
+            for (JsonNode c : credits) {
+                String cname = blankToNull(c.path("name").asText(null));
+                String aname = blankToNull(c.path("artist").path("name").asText(null));
+                String chosenName = aname != null ? aname : cname;
+                if (chosenName != null) artistNames.add(chosenName);
+                String aid = MusicBrainzArtistCache.normalizeValidMbid(c.path("artist").path("id").asText(null));
+                if (aid != null && !artistMbids.contains(aid)) {
+                    artistMbids.add(aid);
+                }
+            }
+        }
+        List<String> isrcs = new ArrayList<>();
+        JsonNode isrcArr = rec.path("isrcs");
+        if (isrcArr.isArray()) {
+            for (JsonNode isrcNode : isrcArr) {
+                String code = normalizeIsrcCode(isrcNode.asText(null));
+                if (code != null && !isrcs.contains(code)) {
+                    isrcs.add(code);
+                }
+            }
+        }
+        String firstReleaseDate = blankToNull(rec.path("first-release-date").asText(null));
+        List<RecordingReleaseSummary> releases = new ArrayList<>();
+        JsonNode relArr = rec.path("releases");
+        if (relArr.isArray()) {
+            for (JsonNode rel : relArr) {
+                String rid = MusicBrainzArtistCache.normalizeValidMbid(rel.path("id").asText(null));
+                String rtitle = blankToNull(rel.path("title").asText(null));
+                if (rid == null && rtitle == null) continue;
+                String rdate = blankToNull(rel.path("date").asText(null));
+                String rcountry = blankToNull(rel.path("country").asText(null));
+                String rstatus = blankToNull(rel.path("status").asText(null));
+                String rtype = normalizeReleaseType(rel.path("release-group").path("primary-type").asText(""));
+                releases.add(new RecordingReleaseSummary(rid, rtitle, rdate, rcountry, rstatus, rtype));
+                if (releases.size() >= 6) break;
+            }
+        }
+        int score = rec.hasNonNull("score") ? rec.path("score").asInt(defaultScore) : defaultScore;
+        return new RecordingSearchHit(id, title, lengthMs, disambiguation, video,
+            artistDisplay, artistNames, artistMbids, isrcs, firstReleaseDate, releases, score);
     }
 
     ReleaseDetail parseReleaseDetail(JsonNode release) {

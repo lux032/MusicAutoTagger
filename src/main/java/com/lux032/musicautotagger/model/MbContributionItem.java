@@ -187,6 +187,84 @@ public class MbContributionItem {
         private boolean included = true;
     }
 
+    public enum LabelResolutionStatus {
+        RESOLVED,
+        AMBIGUOUS,
+        NOT_FOUND,
+        SKIPPED
+    }
+
+    public enum RecordingResolutionStatus {
+        UNCHECKED,
+        AUTO_MATCHED,
+        MANUAL_CONFIRMED,
+        /** 用户显式选择新建 Recording，重检时不再自动重新绑定。 */
+        MANUAL_NEW,
+        NEEDS_REVIEW,
+        NOT_FOUND,
+        SKIPPED
+    }
+
+    @Data
+    public static class LabelCandidate {
+        private String mbid;
+        private String name;
+        private String sortName;
+        private String type;
+        private String country;
+        private String disambiguation;
+        private Integer labelCode;
+        private int score;
+        private String matchReason;
+    }
+
+    @Data
+    public static class LabelResolution {
+        private String rawName;
+        private LabelResolutionStatus status = LabelResolutionStatus.NOT_FOUND;
+        private String selectedMbid;
+        private String canonicalName;
+        private String type;
+        private String country;
+        private String disambiguation;
+        /** 非空表示该厂牌名称或类型可能属于版权持有者、发行商或艺人所属公司，需人工核实实际发行厂牌。 */
+        private String roleWarning;
+        private String reason;
+        private boolean manualOverride;
+        private List<LabelCandidate> candidates = new CopyOnWriteArrayList<>();
+
+        public void setCandidates(List<LabelCandidate> candidates) {
+            this.candidates = copyOnWrite(candidates);
+        }
+
+        public void ensureThreadSafeCollections() {
+            this.candidates = copyOnWrite(this.candidates);
+        }
+    }
+
+    @Data
+    public static class RecordingCandidate {
+        private String recordingId;
+        private String title;
+        private String disambiguation;
+        private String artistDisplay;
+        private long lengthMs;
+        private long durationDiffMs;
+        private String firstReleaseDate;
+        private String sampleReleaseTitle;
+        private boolean matchedByIsrc;
+        private String versionCategory;
+        private String reason;
+    }
+
+    @Data
+    public static class FieldConflictNote {
+        private String field;
+        private String summary;
+        private String adoptedValue;
+        private String rationale;
+    }
+
     @Data
     public static class EntityMbidRef {
         private String mbid;
@@ -206,13 +284,23 @@ public class MbContributionItem {
         private List<String> artists = new CopyOnWriteArrayList<>();
         /** 毫秒级曲目时长，<=0 表示未知 */
         private long durationMs;
+        /** 平台/线上来源原始毫秒时长（与本地实测时长并存以便对比合理误差，不相互无意义覆盖） */
+        private long platformDurationMs;
         /** LOCAL_PRECISE / ONLINE / UNKNOWN */
         private String durationSource;
+        /** 本地音频读取到的标准 ISRC（可选，仅用于 Recording 精确匹配） */
+        private String isrc;
         /** 对应已归档本地音频路径（未匹配时为空） */
         private String localFilePath;
         private double matchedConfidence;
-        /** 前置指纹识别曾命中过的合法 Recording MBID（可选） */
+        /** 已确认复用的合法 Recording MBID（仅高置信指纹、精确 ISRC 或人工确认后填充） */
         private String existingRecordingId;
+        /** existingRecordingId 来源：FINGERPRINT / ISRC_EXACT / MANUAL */
+        private String existingRecordingSource;
+        /** Recording 去重预检状态 */
+        private RecordingResolutionStatus recordingResolutionStatus;
+        /** Recording 去重候选项（无法可靠自动确认的先行配信/已有录音，供人工审核选择） */
+        private List<RecordingCandidate> recordingCandidates = new CopyOnWriteArrayList<>();
 
         private List<String> composers = new CopyOnWriteArrayList<>();
         private List<String> lyricists = new CopyOnWriteArrayList<>();
@@ -274,9 +362,11 @@ public class MbContributionItem {
         public void setLocalHintComposers(List<String> list) { this.localHintComposers = copyOnWrite(list); }
         public void setLocalHintLyricists(List<String> list) { this.localHintLyricists = copyOnWrite(list); }
         public void setLocalHintArrangers(List<String> list) { this.localHintArrangers = copyOnWrite(list); }
+        public void setRecordingCandidates(List<RecordingCandidate> list) { this.recordingCandidates = copyOnWrite(list); }
 
         public void ensureThreadSafeCollections() {
             this.artists = copyOnWrite(this.artists);
+            this.recordingCandidates = copyOnWrite(this.recordingCandidates);
             this.composers = copyOnWrite(this.composers);
             this.lyricists = copyOnWrite(this.lyricists);
             this.arrangers = copyOnWrite(this.arrangers);
@@ -320,6 +410,12 @@ public class MbContributionItem {
         private Map<String, EntityMbidRef> entityMbids = new ConcurrentHashMap<>();
         /** 规范化人名键 -> 完整三层解析明细（含 AMBIGUOUS 同名候选、UNRESOLVED 与人工覆盖状态） */
         private Map<String, ReviewItem.EntityMbidResolution> entityMbidResolutions = new ConcurrentHashMap<>();
+        /** 厂牌实体解析结果（按拆分后的厂牌顺序保存，支持已有 MBID 复用与歧义候选人工确认） */
+        private List<LabelResolution> labelResolutions = new CopyOnWriteArrayList<>();
+        /** 跨数据源冲突及采用依据记录（用于前端审阅与 Edit Note 如实说明） */
+        private List<FieldConflictNote> conflictNotes = new CopyOnWriteArrayList<>();
+        /** 用户是否已在工作台实际保存审阅过该草稿（Edit Note 仅如实反映执行状态，绝不伪称已审阅） */
+        private boolean draftReviewedByUser;
 
         public void setAlbumArtists(List<String> albumArtists) { this.albumArtists = copyOnWrite(albumArtists); }
         public void setSourceUrls(List<SourceUrlEntry> sourceUrls) { this.sourceUrls = copyOnWrite(sourceUrls); }
@@ -328,6 +424,8 @@ public class MbContributionItem {
         public void setEntityMbidResolutions(Map<String, ReviewItem.EntityMbidResolution> map) {
             this.entityMbidResolutions = concurrentMap(map);
         }
+        public void setLabelResolutions(List<LabelResolution> list) { this.labelResolutions = copyOnWrite(list); }
+        public void setConflictNotes(List<FieldConflictNote> list) { this.conflictNotes = copyOnWrite(list); }
 
         public void ensureThreadSafeCollections() {
             this.albumArtists = copyOnWrite(this.albumArtists);
@@ -338,6 +436,11 @@ public class MbContributionItem {
             }
             this.entityMbids = concurrentMap(this.entityMbids);
             this.entityMbidResolutions = concurrentMap(this.entityMbidResolutions);
+            this.labelResolutions = copyOnWrite(this.labelResolutions);
+            for (LabelResolution lr : this.labelResolutions) {
+                if (lr != null) lr.ensureThreadSafeCollections();
+            }
+            this.conflictNotes = copyOnWrite(this.conflictNotes);
         }
     }
 

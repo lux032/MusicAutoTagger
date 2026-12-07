@@ -1,5 +1,7 @@
 package com.lux032.musicautotagger.service;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lux032.musicautotagger.config.MusicConfig;
 import com.lux032.musicautotagger.model.MbContributionItem;
 import com.lux032.musicautotagger.model.MusicMetadata;
@@ -42,10 +44,16 @@ import java.util.regex.Pattern;
 public class MusicBrainzContributionService implements AutoCloseable {
 
     private static final String COVER_DOWNLOAD_API = "/api/mb-contributions/cover";
+    private static final ObjectMapper DRAFT_CLONER = new ObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private static final double MIN_TRACK_MATCH_CONFIDENCE = 0.6;
     private static final double MIN_RECORDING_SEED_CONFIDENCE = 0.8;
     private static final Pattern MB_ARTIST_URL_PATTERN = Pattern.compile(
         "(?i)^https?://(?:[a-z0-9-]+\\.)?musicbrainz\\.org/artist/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#].*)?$");
+    private static final Pattern MB_LABEL_URL_PATTERN = Pattern.compile(
+        "(?i)^https?://(?:[a-z0-9-]+\\.)?musicbrainz\\.org/label/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#].*)?$");
+    private static final Pattern MB_RECORDING_URL_PATTERN = Pattern.compile(
+        "(?i)^https?://(?:[a-z0-9-]+\\.)?musicbrainz\\.org/recording/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#].*)?$");
     private static final Set<String> ALLOWED_CREDIT_SOURCES = Set.of(
         "MANUAL", "LOCAL", "ONLINE_VERIFIED", "ONLINE_PROBABLE", "MUSICBRAINZ", "NONE");
 
@@ -175,8 +183,20 @@ public class MusicBrainzContributionService implements AutoCloseable {
         String barcode,
         String language,
         String script,
-        List<String> includedSourceUrls
-    ) { }
+        List<String> includedSourceUrls,
+        Map<String, String> labelMbidOverrides,
+        Map<String, String> trackRecordingOverrides
+    ) {
+        public DraftPatch(String title, String comment, Boolean useExistingReleaseGroup,
+                          String releaseType, String releaseDate, String country,
+                          String mediaFormat, String label, String catalogNumber,
+                          String barcode, String language, String script,
+                          List<String> includedSourceUrls) {
+            this(title, comment, useExistingReleaseGroup, releaseType, releaseDate, country,
+                mediaFormat, label, catalogNumber, barcode, language, script,
+                includedSourceUrls, null, null);
+        }
+    }
 
     /** 启动恢复：重新调度崩溃前停留在 CHECKING 状态的条目，避免重启后永久卡在预检中。 */
     private void recoverInterruptedCheckingItems() {
@@ -329,20 +349,117 @@ public class MusicBrainzContributionService implements AutoCloseable {
         return getDetailView(existing.getId()).orElseThrow();
     }
 
+    /** 解析并严格校验用户提交的 MusicBrainz Label URL 或纯 UUID。 */
+    public static String extractLabelMbid(String rawUrlOrMbid) {
+        if (rawUrlOrMbid == null || rawUrlOrMbid.isBlank()) return null;
+        String trimmed = rawUrlOrMbid.trim();
+        String direct = MusicBrainzArtistCache.normalizeValidMbid(trimmed);
+        if (direct != null) return direct;
+        Matcher m = MB_LABEL_URL_PATTERN.matcher(trimmed);
+        return m.matches() ? MusicBrainzArtistCache.normalizeValidMbid(m.group(1)) : null;
+    }
+
+    /** 解析并严格校验用户提交的 MusicBrainz Recording URL 或纯 UUID。 */
+    public static String extractRecordingMbid(String rawUrlOrMbid) {
+        if (rawUrlOrMbid == null || rawUrlOrMbid.isBlank()) return null;
+        String trimmed = rawUrlOrMbid.trim();
+        String direct = MusicBrainzArtistCache.normalizeValidMbid(trimmed);
+        if (direct != null) return direct;
+        Matcher m = MB_RECORDING_URL_PATTERN.matcher(trimmed);
+        return m.matches() ? MusicBrainzArtistCache.normalizeValidMbid(m.group(1)) : null;
+    }
+
     public DetailView updateDraft(String id, DraftPatch patch) throws IOException {
         if (patch == null) {
             throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", "缺少草稿更新参数");
         }
+        // 严格预校验 Label 与 Recording MBID 覆盖参数
+        Map<String, String> normalizedLabelOverrides = new LinkedHashMap<>();
+        if (patch.labelMbidOverrides() != null) {
+            for (Map.Entry<String, String> e : patch.labelMbidOverrides().entrySet()) {
+                String rawName = trimToNull(e.getKey());
+                if (rawName == null) {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request", "厂牌名不能为空");
+                }
+                String rawVal = e.getValue();
+                if (rawVal == null || rawVal.isBlank()) {
+                    normalizedLabelOverrides.put(rawName, "");
+                } else {
+                    String valid = extractLabelMbid(rawVal);
+                    if (valid == null) {
+                        throw new MusicBrainzReleaseBackfillService.BackfillException(400,
+                            "mb.contribution.label.mbid.invalid",
+                            "非法的 MusicBrainz Label MBID 或链接: " + rawVal.trim());
+                    }
+                    normalizedLabelOverrides.put(rawName, valid);
+                }
+            }
+        }
+        Map<String, String> normalizedRecOverrides = new LinkedHashMap<>();
+        if (patch.trackRecordingOverrides() != null) {
+            for (Map.Entry<String, String> e : patch.trackRecordingOverrides().entrySet()) {
+                String posKey = trimToNull(e.getKey());
+                if (posKey == null || !posKey.matches("^\\d+:\\d+$")) {
+                    throw new MusicBrainzReleaseBackfillService.BackfillException(400, "invalid.request",
+                        "曲目定位键格式无效（应为 discNo:trackNo）");
+                }
+                String rawVal = e.getValue();
+                if (rawVal == null || rawVal.isBlank()) {
+                    normalizedRecOverrides.put(posKey, "");
+                } else {
+                    String valid = extractRecordingMbid(rawVal);
+                    if (valid == null) {
+                        throw new MusicBrainzReleaseBackfillService.BackfillException(400,
+                            "mb.contribution.recording.mbid.invalid",
+                            "非法的 MusicBrainz Recording MBID 或链接: " + rawVal.trim());
+                    }
+                    normalizedRecOverrides.put(posKey, valid);
+                }
+            }
+        }
+
+        MbContributionItem snapshot = store.get(id);
+        if (snapshot == null) {
+            throw new MusicBrainzReleaseBackfillService.BackfillException(404, "mb.contribution.not.found", "回馈条目不存在");
+        }
+        MbContributionItem.ReleaseDraft snapDraft = snapshot.getDraft();
+
+        // P2-30: 校验每个 Recording 覆盖键是否唯一匹配当前草稿中的曲目
+        if (!normalizedRecOverrides.isEmpty()) {
+            validateTrackOverrideKeysMatch(snapDraft, normalizedRecOverrides.keySet());
+        }
+
+        // P2-29: 若手工输入的 Label / Recording MBID 不在已有候选列表中，向 MusicBrainz 核验实体存在性与类型
+        Map<String, MusicBrainzClient.LabelMatch> verifiedLabels = verifyCustomLabelOverrides(snapDraft, normalizedLabelOverrides);
+        verifyCustomRecordingOverrides(snapDraft, normalizedRecOverrides);
+
+        java.util.concurrent.atomic.AtomicReference<MusicBrainzReleaseBackfillService.BackfillException> validationError =
+            new java.util.concurrent.atomic.AtomicReference<>();
         Optional<MbContributionItem> updated = store.update(id, item -> {
+            MbContributionItem.ReleaseDraft d = item.getDraft();
+            if (!normalizedRecOverrides.isEmpty()) {
+                try {
+                    validateTrackOverrideKeysMatch(d, normalizedRecOverrides.keySet());
+                } catch (MusicBrainzReleaseBackfillService.BackfillException ex) {
+                    validationError.set(ex);
+                    return;
+                }
+            }
             if (patch.useExistingReleaseGroup() != null) {
                 item.setUseExistingReleaseGroup(patch.useExistingReleaseGroup());
             }
-            MbContributionItem.ReleaseDraft d = item.getDraft();
             if (patch.title() != null) d.setTitle(trimToNull(patch.title()));
             if (patch.comment() != null) d.setComment(trimToNull(patch.comment()));
             if (patch.releaseType() != null) d.setReleaseType(trimToNull(patch.releaseType()));
-            if (patch.releaseDate() != null) d.setReleaseDate(trimToNull(patch.releaseDate()));
-            if (patch.country() != null) d.setCountry(trimToNull(patch.country()));
+            if (patch.releaseDate() != null) {
+                String rawDate = trimToNull(patch.releaseDate());
+                String normDate = MusicBrainzSeedBuilder.normalizeReleaseDate(rawDate);
+                d.setReleaseDate(normDate != null ? normDate : rawDate);
+            }
+            if (patch.country() != null) {
+                String c = trimToNull(patch.country());
+                d.setCountry(c == null ? null : c.toUpperCase(Locale.ROOT));
+            }
             if (patch.mediaFormat() != null) d.setMediaFormat(trimToNull(patch.mediaFormat()));
             if (patch.label() != null) d.setLabel(trimToNull(patch.label()));
             if (patch.catalogNumber() != null) d.setCatalogNumber(trimToNull(patch.catalogNumber()));
@@ -352,19 +469,259 @@ public class MusicBrainzContributionService implements AutoCloseable {
             if (patch.includedSourceUrls() != null && d.getSourceUrls() != null) {
                 Set<String> wanted = new LinkedHashSet<>();
                 for (String u : patch.includedSourceUrls()) {
-                    if (u != null && !u.isBlank()) wanted.add(u.trim());
+                    if (u != null && !u.isBlank()) {
+                        wanted.add(u.trim());
+                        String canon = MusicBrainzSeedBuilder.canonicalSafePublicHttpUrl(u);
+                        if (canon != null) wanted.add(canon);
+                    }
                 }
                 for (MbContributionItem.SourceUrlEntry src : d.getSourceUrls()) {
                     if (src != null && src.getUrl() != null) {
-                        src.setIncluded(wanted.contains(src.getUrl().trim()));
+                        String raw = src.getUrl().trim();
+                        String canon = MusicBrainzSeedBuilder.canonicalSafePublicHttpUrl(raw);
+                        src.setIncluded(wanted.contains(raw) || (canon != null && wanted.contains(canon)));
                     }
                 }
             }
+            if (!normalizedLabelOverrides.isEmpty()) {
+                applyLabelMbidOverrides(d, normalizedLabelOverrides, verifiedLabels);
+            }
+            if (!normalizedRecOverrides.isEmpty()) {
+                applyTrackRecordingOverrides(d, normalizedRecOverrides);
+            }
+            d.setDraftReviewedByUser(true);
         });
+        if (validationError.get() != null) {
+            throw validationError.get();
+        }
         if (updated.isEmpty()) {
             throw new MusicBrainzReleaseBackfillService.BackfillException(404, "mb.contribution.not.found", "回馈条目不存在");
         }
         return toDetailView(updated.get());
+    }
+
+    private static void validateTrackOverrideKeysMatch(MbContributionItem.ReleaseDraft draft, Set<String> keys)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        if (draft != null && draft.getTracks() != null) {
+            for (MbContributionItem.ContributionTrack ct : draft.getTracks()) {
+                if (ct == null) continue;
+                int disc = ct.getDiscNo() > 0 ? ct.getDiscNo() : 1;
+                String key = disc + ":" + ct.getTrackNo();
+                counts.merge(key, 1, Integer::sum);
+            }
+        }
+        for (String key : keys) {
+            int matched = counts.getOrDefault(key, 0);
+            if (matched != 1) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400,
+                    "mb.contribution.track.not.found",
+                    "曲目定位键未唯一匹配当前草稿曲目: " + key);
+            }
+        }
+    }
+
+    private Map<String, MusicBrainzClient.LabelMatch> verifyCustomLabelOverrides(
+            MbContributionItem.ReleaseDraft draft,
+            Map<String, String> overrides) throws MusicBrainzReleaseBackfillService.BackfillException {
+        Map<String, MusicBrainzClient.LabelMatch> verified = new LinkedHashMap<>();
+        if (overrides.isEmpty() || mbClient == null) {
+            return verified;
+        }
+        Map<String, MbContributionItem.LabelResolution> existingByNorm = new LinkedHashMap<>();
+        if (draft != null && draft.getLabelResolutions() != null) {
+            for (MbContributionItem.LabelResolution lr : draft.getLabelResolutions()) {
+                if (lr != null && meaningful(lr.getRawName())) {
+                    existingByNorm.put(MusicBrainzLabelResolver.normalizeForComparison(lr.getRawName()), lr);
+                }
+            }
+        }
+        for (Map.Entry<String, String> e : overrides.entrySet()) {
+            String targetMbid = e.getValue();
+            if (targetMbid == null || targetMbid.isEmpty() || verified.containsKey(targetMbid)) continue;
+            MbContributionItem.LabelResolution existing = existingByNorm.get(
+                MusicBrainzLabelResolver.normalizeForComparison(e.getKey()));
+            boolean inCandidates = false;
+            if (existing != null) {
+                if (targetMbid.equalsIgnoreCase(existing.getSelectedMbid()) && meaningful(existing.getCanonicalName())) {
+                    inCandidates = true;
+                } else if (existing.getCandidates() != null) {
+                    for (MbContributionItem.LabelCandidate c : existing.getCandidates()) {
+                        if (c != null && targetMbid.equalsIgnoreCase(c.getMbid())) {
+                            inCandidates = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (inCandidates) continue;
+            Optional<MusicBrainzClient.LabelMatch> hit;
+            try {
+                hit = mbClient.getLabelById(targetMbid);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new MusicBrainzReleaseBackfillService.BackfillException(503,
+                    "mb.contribution.verify.interrupted", "核验 Label MBID 被中断");
+            } catch (IOException ioe) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(502,
+                    "mb.contribution.label.verify.failed", "核验 Label MBID 失败: " + ioe.getMessage());
+            }
+            if (hit == null || hit.isEmpty()) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400,
+                    "mb.contribution.label.mbid.invalid",
+                    "MusicBrainz 中未找到对应的 Label 实体: " + targetMbid);
+            }
+            verified.put(targetMbid, hit.get());
+        }
+        return verified;
+    }
+
+    private void verifyCustomRecordingOverrides(MbContributionItem.ReleaseDraft draft,
+                                                Map<String, String> overrides)
+            throws MusicBrainzReleaseBackfillService.BackfillException {
+        if (overrides.isEmpty() || mbClient == null) {
+            return;
+        }
+        Map<String, MbContributionItem.ContributionTrack> byPos = new LinkedHashMap<>();
+        if (draft != null && draft.getTracks() != null) {
+            for (MbContributionItem.ContributionTrack ct : draft.getTracks()) {
+                if (ct == null) continue;
+                int disc = ct.getDiscNo() > 0 ? ct.getDiscNo() : 1;
+                byPos.put(disc + ":" + ct.getTrackNo(), ct);
+            }
+        }
+        Set<String> alreadyVerified = new LinkedHashSet<>();
+        for (Map.Entry<String, String> e : overrides.entrySet()) {
+            String targetMbid = e.getValue();
+            if (targetMbid == null || targetMbid.isEmpty() || alreadyVerified.contains(targetMbid)) continue;
+            MbContributionItem.ContributionTrack track = byPos.get(e.getKey());
+            boolean inCandidates = false;
+            if (track != null) {
+                if (targetMbid.equalsIgnoreCase(track.getExistingRecordingId())
+                        && (track.getRecordingResolutionStatus() == MbContributionItem.RecordingResolutionStatus.AUTO_MATCHED
+                            || track.getRecordingResolutionStatus() == MbContributionItem.RecordingResolutionStatus.MANUAL_CONFIRMED)) {
+                    inCandidates = true;
+                } else if (track.getRecordingCandidates() != null) {
+                    for (MbContributionItem.RecordingCandidate c : track.getRecordingCandidates()) {
+                        if (c != null && targetMbid.equalsIgnoreCase(c.getRecordingId())) {
+                            inCandidates = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (inCandidates) continue;
+            Optional<MusicBrainzClient.RecordingSearchHit> hit;
+            try {
+                hit = mbClient.getRecordingSummaryById(targetMbid);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new MusicBrainzReleaseBackfillService.BackfillException(503,
+                    "mb.contribution.verify.interrupted", "核验 Recording MBID 被中断");
+            } catch (IOException ioe) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(502,
+                    "mb.contribution.recording.verify.failed", "核验 Recording MBID 失败: " + ioe.getMessage());
+            }
+            if (hit == null || hit.isEmpty()) {
+                throw new MusicBrainzReleaseBackfillService.BackfillException(400,
+                    "mb.contribution.recording.mbid.invalid",
+                    "MusicBrainz 中未找到对应的 Recording 实体: " + targetMbid);
+            }
+            alreadyVerified.add(targetMbid);
+        }
+    }
+
+    private static void applyLabelMbidOverrides(MbContributionItem.ReleaseDraft draft,
+                                                Map<String, String> overrides,
+                                                Map<String, MusicBrainzClient.LabelMatch> verifiedLabels) {
+        List<MbContributionItem.LabelResolution> existing = new ArrayList<>(draft.getLabelResolutions());
+        Map<String, MbContributionItem.LabelResolution> byNorm = new LinkedHashMap<>();
+        for (MbContributionItem.LabelResolution lr : existing) {
+            if (lr != null && meaningful(lr.getRawName())) {
+                byNorm.put(MusicBrainzLabelResolver.normalizeForComparison(lr.getRawName()), lr);
+            }
+        }
+        for (Map.Entry<String, String> e : overrides.entrySet()) {
+            String rawName = e.getKey();
+            String normKey = MusicBrainzLabelResolver.normalizeForComparison(rawName);
+            String targetMbid = e.getValue();
+            MbContributionItem.LabelResolution lr = byNorm.get(normKey);
+            if (lr == null) {
+                lr = new MbContributionItem.LabelResolution();
+                lr.setRawName(rawName);
+                byNorm.put(normKey, lr);
+            }
+            lr.setManualOverride(true);
+            if (targetMbid.isEmpty()) {
+                lr.setStatus(MbContributionItem.LabelResolutionStatus.NOT_FOUND);
+                lr.setSelectedMbid(null);
+                lr.setCanonicalName(null);
+                lr.setType(null);
+                lr.setCountry(null);
+                lr.setDisambiguation(null);
+                lr.setRoleWarning(MusicBrainzLabelResolver.buildRoleWarning(
+                    rawName, MusicBrainzLabelResolver.hasCopyrightPrefix(rawName), null));
+                lr.setReason("用户手工取消绑定 Label MBID");
+            } else {
+                MbContributionItem.LabelCandidate matched = null;
+                if (lr.getCandidates() != null) {
+                    for (MbContributionItem.LabelCandidate c : lr.getCandidates()) {
+                        if (c != null && targetMbid.equalsIgnoreCase(c.getMbid())) {
+                            matched = c;
+                            break;
+                        }
+                    }
+                }
+                MusicBrainzClient.LabelMatch verified = verifiedLabels == null ? null : verifiedLabels.get(targetMbid);
+                lr.setStatus(MbContributionItem.LabelResolutionStatus.RESOLVED);
+                lr.setSelectedMbid(targetMbid);
+                if (matched != null) {
+                    lr.setCanonicalName(meaningful(matched.getName()) ? matched.getName() : null);
+                    lr.setType(matched.getType());
+                    lr.setCountry(matched.getCountry());
+                    lr.setDisambiguation(matched.getDisambiguation());
+                    lr.setRoleWarning(MusicBrainzLabelResolver.buildRoleWarning(
+                        rawName, MusicBrainzLabelResolver.hasCopyrightPrefix(rawName), matched.getType()));
+                } else if (verified != null) {
+                    lr.setCanonicalName(meaningful(verified.name()) ? verified.name() : null);
+                    lr.setType(verified.type());
+                    lr.setCountry(verified.country());
+                    lr.setDisambiguation(verified.disambiguation());
+                    lr.setRoleWarning(MusicBrainzLabelResolver.buildRoleWarning(
+                        rawName, MusicBrainzLabelResolver.hasCopyrightPrefix(rawName), verified.type()));
+                } else {
+                    lr.setCanonicalName(null);
+                    lr.setType(null);
+                    lr.setCountry(null);
+                    lr.setDisambiguation(null);
+                    lr.setRoleWarning(MusicBrainzLabelResolver.buildRoleWarning(
+                        rawName, MusicBrainzLabelResolver.hasCopyrightPrefix(rawName), null));
+                }
+                lr.setReason("用户手工确认 Label MBID");
+            }
+        }
+        draft.setLabelResolutions(new ArrayList<>(byNorm.values()));
+    }
+
+    private static void applyTrackRecordingOverrides(MbContributionItem.ReleaseDraft draft,
+                                                     Map<String, String> overrides) {
+        if (draft.getTracks() == null) return;
+        for (MbContributionItem.ContributionTrack ct : draft.getTracks()) {
+            if (ct == null) continue;
+            int disc = ct.getDiscNo() > 0 ? ct.getDiscNo() : 1;
+            String key = disc + ":" + ct.getTrackNo();
+            if (!overrides.containsKey(key)) continue;
+            String val = overrides.get(key);
+            if (val == null || val.isEmpty()) {
+                ct.setExistingRecordingId(null);
+                ct.setExistingRecordingSource("MANUAL_NEW");
+                ct.setRecordingResolutionStatus(MbContributionItem.RecordingResolutionStatus.MANUAL_NEW);
+            } else {
+                ct.setExistingRecordingId(val);
+                ct.setExistingRecordingSource("MANUAL");
+                ct.setRecordingResolutionStatus(MbContributionItem.RecordingResolutionStatus.MANUAL_CONFIRMED);
+            }
+        }
     }
 
     /** 逐轨幕后人员人工核对补丁。 */
@@ -1581,7 +1938,22 @@ public class MusicBrainzContributionService implements AutoCloseable {
         final long expectedRevision = current.getRevision();
         final String previousRgId = current.getMatchedReleaseGroupId();
         try {
-            MusicBrainzExistenceChecker.CheckResult result = checker.check(current.getDraft(), enforceCaseD);
+            MbContributionItem.ReleaseDraft detachedDraft = deepCopyDraft(current.getDraft());
+            MusicBrainzExistenceChecker.CheckResult result = checker.check(detachedDraft, enforceCaseD);
+            MbContributionItem.ReleaseDraft enrichedDraft = null;
+            if ((result.checkCase() == MbContributionItem.CheckCase.MISSING_EDITION
+                    || result.checkCase() == MbContributionItem.CheckCase.MISSING_RELEASE_GROUP)
+                    && detachedDraft != null) {
+                enrichedDraft = detachedDraft;
+                try {
+                    checker.enrichDraftEntityResolutions(enrichedDraft);
+                } catch (InterruptedException ie) {
+                    throw ie;
+                } catch (Exception enrichEx) {
+                    log.debug("预检阶段解析 Label/Recording 候选失败（不影响主预检结论）: {}", enrichEx.getMessage());
+                }
+            }
+            final MbContributionItem.ReleaseDraft finalEnriched = enrichedDraft;
             store.update(itemId, it -> {
                 // 防止并发检查重新打开已忽略/已完成的终态条目，或用过期结果覆盖更新的检查
                 if (it.isTerminal()) {
@@ -1602,6 +1974,9 @@ public class MusicBrainzContributionService implements AutoCloseable {
                 it.setMatchedReleaseCountry(result.matchedReleaseCountry());
                 it.setMatchedTrackCount(result.matchedTrackCount());
                 it.setExistingGroupReleases(result.existingGroupReleases());
+                if (finalEnriched != null && it.getDraft() != null) {
+                    mergeEnrichedEntityResolutions(it.getDraft(), finalEnriched);
+                }
                 if (it.getLinkedReleaseId() != null && !it.getLinkedReleaseId().isBlank()) {
                     it.setStatus(MbContributionItem.Status.LINKED);
                     return;
@@ -1701,10 +2076,13 @@ public class MusicBrainzContributionService implements AutoCloseable {
             ? snapshot.finalAlbumArtists()
             : (cand.getAlbumArtists() != null && !cand.getAlbumArtists().isEmpty() ? cand.getAlbumArtists() : cand.getArtists());
         draft.setAlbumArtists(albumArtists);
-        draft.setReleaseDate(meaningful(snapshot.finalDate()) ? snapshot.finalDate().trim() : cand.getReleaseDate());
-        draft.setCountry(trimToNull(cand.getCountry()));
+        String rawDate = meaningful(snapshot.finalDate()) ? snapshot.finalDate().trim() : cand.getReleaseDate();
+        String normDate = MusicBrainzSeedBuilder.normalizeReleaseDate(rawDate);
+        draft.setReleaseDate(normDate != null ? normDate : trimToNull(rawDate));
+        String rawCountry = trimToNull(cand.getCountry());
+        draft.setCountry(rawCountry == null ? null : rawCountry.toUpperCase(Locale.ROOT));
         draft.setReleaseType(trimToNull(cand.getReleaseType()));
-        draft.setMediaFormat(inferMediaFormat(cand.getMediaFormat(), cand.getEdition(), snapshot.archivedFiles()));
+        draft.setMediaFormat(inferMediaFormat(cand.getMediaFormat(), cand.getEdition(), cand.getSources(), snapshot.archivedFiles()));
         draft.setLabel(trimToNull(cand.getLabel()));
         draft.setCatalogNumber(trimToNull(cand.getCatalogNumber()));
         draft.setBarcode(trimToNull(cand.getBarcode()));
@@ -1714,8 +2092,11 @@ public class MusicBrainzContributionService implements AutoCloseable {
         // 若联网候选缺 barcode/label/catno，尝试从已归档音频原有标签保守补全
         fillMissingReleaseFieldsFromArchivedFiles(draft, snapshot.archivedFiles());
 
-        draft.setSourceUrls(buildSourceEntries(cand.getSources()));
+        draft.setSourceUrls(buildSourceEntries(cand.getSources(), draft.getAlbumArtist()));
         draft.setEntityMbids(buildEntityMbidRefs(cand.getEntityMbids(), snapshot.effectiveEntityMbids()));
+        if (cand.getEntityMbids() != null && !cand.getEntityMbids().isEmpty()) {
+            draft.setEntityMbidResolutions(cand.getEntityMbids());
+        }
 
         List<MbContributionItem.ContributionTrack> tracks = new ArrayList<>();
         Map<String, ResolvedTrackSnapshot> resolvedMap = snapshot.resolvedTracksByOriginalPath() == null
@@ -1743,19 +2124,21 @@ public class MusicBrainzContributionService implements AutoCloseable {
                 }
                 ct.setMatchedConfidence(ot.getMatchConfidence());
 
+                long platformDurationMs = (ot.getDuration() != null && ot.getDuration() > 0) ? ot.getDuration() * 1000L : 0L;
+                ct.setPlatformDurationMs(platformDurationMs);
+
                 ResolvedTrackSnapshot resolved = ot.getMatchedFilePath() == null ? null : resolvedMap.get(ot.getMatchedFilePath());
                 if (resolved != null) {
                     ct.setLocalFilePath(resolved.archivedFilePath());
-                    // 仅对高置信匹配曲目采信本地精准时长与经查证的 Recording MBID
+                    Optional<Path> verifiedLocal = meaningful(resolved.archivedFilePath())
+                        ? MusicBrainzReleaseBackfillService.resolveRealFileUnderOutputRoot(config, resolved.archivedFilePath())
+                        : Optional.empty();
+                    // 仅对高置信匹配曲目采信本地精准时长；ISRC 与前置指纹仅在高置信（>= MIN_RECORDING_SEED_CONFIDENCE）时采信
                     if (ot.getMatchConfidence() >= MIN_TRACK_MATCH_CONFIDENCE) {
                         double durSec = resolved.preciseDurationSec();
-                        if (durSec <= 0 && meaningful(resolved.archivedFilePath())) {
-                            Optional<Path> verified = MusicBrainzReleaseBackfillService.resolveRealFileUnderOutputRoot(
-                                config, resolved.archivedFilePath());
-                            if (verified.isPresent()) {
-                                Double probed = TagWriterService.readPreciseDuration(verified.get().toFile());
-                                if (probed != null && probed > 0) durSec = probed;
-                            }
+                        if (durSec <= 0 && verifiedLocal.isPresent()) {
+                            Double probed = TagWriterService.readPreciseDuration(verifiedLocal.get().toFile());
+                            if (probed != null && probed > 0) durSec = probed;
                         }
                         if (durSec > 0) {
                             ct.setDurationMs(Math.round(durSec * 1000.0));
@@ -1763,7 +2146,19 @@ public class MusicBrainzContributionService implements AutoCloseable {
                         }
                     }
                     if (ot.getMatchConfidence() >= MIN_RECORDING_SEED_CONFIDENCE) {
-                        ct.setExistingRecordingId(MusicBrainzArtistCache.normalizeValidMbid(resolved.existingRecordingId()));
+                        if (verifiedLocal.isPresent() && tagWriter != null) {
+                            MusicMetadata localMd = tagWriter.readTags(verifiedLocal.get().toFile());
+                            if (localMd != null && meaningful(localMd.getIsrc())) {
+                                ct.setIsrc(MusicBrainzClient.normalizeIsrcCode(localMd.getIsrc()));
+                            }
+                        }
+                        String validRec = MusicBrainzArtistCache.normalizeValidMbid(resolved.existingRecordingId());
+                        if (validRec != null) {
+                            // 仅暂存为未核验指纹候选，须经 MusicBrainzRecordingMatcher 核验通过后方可升为 AUTO_MATCHED
+                            ct.setExistingRecordingId(validRec);
+                            ct.setExistingRecordingSource("FINGERPRINT");
+                            ct.setRecordingResolutionStatus(MbContributionItem.RecordingResolutionStatus.UNCHECKED);
+                        }
                     }
                     ct.setComposers(resolved.composers());
                     ct.setLyricists(resolved.lyricists());
@@ -1774,8 +2169,8 @@ public class MusicBrainzContributionService implements AutoCloseable {
                 } else {
                     copyCreditsFromOnlineTrack(ct, ot);
                 }
-                if (ct.getDurationMs() <= 0 && ot.getDuration() != null && ot.getDuration() > 0) {
-                    ct.setDurationMs(ot.getDuration() * 1000L);
+                if (ct.getDurationMs() <= 0 && platformDurationMs > 0) {
+                    ct.setDurationMs(platformDurationMs);
                     ct.setDurationSource("ONLINE");
                 } else if (ct.getDurationMs() <= 0) {
                     ct.setDurationSource("UNKNOWN");
@@ -1918,8 +2313,8 @@ public class MusicBrainzContributionService implements AutoCloseable {
             if (verified.isEmpty()) continue;
             MusicMetadata md = tagWriter.readTags(verified.get().toFile());
             if (md == null) continue;
-            if (!meaningful(draft.getBarcode()) && meaningful(md.getBarcode())) {
-                draft.setBarcode(md.getBarcode().trim());
+            if (!meaningful(draft.getBarcode()) && MusicBrainzClient.normalizeBarcodeDigits(md.getBarcode()) != null) {
+                draft.setBarcode(MusicBrainzClient.normalizeBarcodeDigits(md.getBarcode()));
             }
             if (!meaningful(draft.getCatalogNumber()) && meaningful(md.getCatalogNumber())) {
                 draft.setCatalogNumber(md.getCatalogNumber().trim());
@@ -1931,21 +2326,161 @@ public class MusicBrainzContributionService implements AutoCloseable {
         }
     }
 
-    private static List<MbContributionItem.SourceUrlEntry> buildSourceEntries(List<ReviewItem.OnlineEvidence> sources) {
-        List<MbContributionItem.SourceUrlEntry> entries = new ArrayList<>();
-        if (sources == null) return entries;
-        Set<String> seen = new LinkedHashSet<>();
+    private static MbContributionItem.ReleaseDraft deepCopyDraft(MbContributionItem.ReleaseDraft draft) {
+        if (draft == null) return null;
+        try {
+            return DRAFT_CLONER.readValue(DRAFT_CLONER.writeValueAsBytes(draft), MbContributionItem.ReleaseDraft.class);
+        } catch (IOException e) {
+            return draft;
+        }
+    }
+
+    static void mergeEnrichedEntityResolutions(MbContributionItem.ReleaseDraft target,
+                                               MbContributionItem.ReleaseDraft enriched) {
+        if (target == null || enriched == null) return;
+
+        // 1. Label 合并：按当前草稿真实厂牌列表对齐，并始终保留并发期间的手工覆写（manualOverride=true）
+        if (enriched.getLabelResolutions() != null) {
+            Map<String, MbContributionItem.LabelResolution> targetByNorm = new LinkedHashMap<>();
+            if (target.getLabelResolutions() != null) {
+                for (MbContributionItem.LabelResolution lr : target.getLabelResolutions()) {
+                    if (lr != null && meaningful(lr.getRawName())) {
+                        targetByNorm.putIfAbsent(MusicBrainzLabelResolver.normalizeForComparison(lr.getRawName()), lr);
+                    }
+                }
+            }
+            Map<String, MbContributionItem.LabelResolution> enrichedByNorm = new LinkedHashMap<>();
+            for (MbContributionItem.LabelResolution lr : enriched.getLabelResolutions()) {
+                if (lr != null && meaningful(lr.getRawName())) {
+                    enrichedByNorm.putIfAbsent(MusicBrainzLabelResolver.normalizeForComparison(lr.getRawName()), lr);
+                }
+            }
+            List<String> currentLabels = MusicBrainzSeedBuilder.splitCompositeLabels(target.getLabel());
+            List<MbContributionItem.LabelResolution> mergedLabels = new ArrayList<>();
+            Set<String> emittedKeys = new LinkedHashSet<>();
+            for (String labelName : currentLabels) {
+                String key = MusicBrainzLabelResolver.normalizeForComparison(labelName);
+                if (!emittedKeys.add(key)) continue;
+                MbContributionItem.LabelResolution existing = targetByNorm.get(key);
+                if (existing != null && existing.isManualOverride()) {
+                    mergedLabels.add(existing);
+                } else if (enrichedByNorm.containsKey(key)) {
+                    MbContributionItem.LabelResolution fresh = enrichedByNorm.get(key);
+                    fresh.setRawName(labelName);
+                    mergedLabels.add(fresh);
+                } else if (existing != null) {
+                    mergedLabels.add(existing);
+                }
+            }
+            // 保留已手工覆写但用户尚未改名到一致的既有条目，避免丢失人工选择
+            for (Map.Entry<String, MbContributionItem.LabelResolution> e : targetByNorm.entrySet()) {
+                if (e.getValue().isManualOverride() && emittedKeys.add(e.getKey())) {
+                    mergedLabels.add(e.getValue());
+                }
+            }
+            target.setLabelResolutions(mergedLabels);
+        }
+
+        // 2. Recording 合并：始终保留 MANUAL_CONFIRMED 与 MANUAL_NEW；完成重检时同步传播自动绑定的清除
+        if (target.getTracks() != null && enriched.getTracks() != null) {
+            Map<String, MbContributionItem.ContributionTrack> byPos = new LinkedHashMap<>();
+            for (MbContributionItem.ContributionTrack et : enriched.getTracks()) {
+                if (et == null) continue;
+                int disc = et.getDiscNo() > 0 ? et.getDiscNo() : 1;
+                byPos.put(disc + ":" + et.getTrackNo(), et);
+            }
+            for (MbContributionItem.ContributionTrack tt : target.getTracks()) {
+                if (tt == null) continue;
+                if (tt.getRecordingResolutionStatus() == MbContributionItem.RecordingResolutionStatus.MANUAL_CONFIRMED
+                        || tt.getRecordingResolutionStatus() == MbContributionItem.RecordingResolutionStatus.MANUAL_NEW) {
+                    continue;
+                }
+                int disc = tt.getDiscNo() > 0 ? tt.getDiscNo() : 1;
+                MbContributionItem.ContributionTrack et = byPos.get(disc + ":" + tt.getTrackNo());
+                if (et == null) continue;
+                if (et.getRecordingResolutionStatus() == MbContributionItem.RecordingResolutionStatus.SKIPPED) {
+                    // 跳过查询时不破坏已有非指纹绑定；仅更新跳过状态（未核验指纹已清除）
+                    if ("FINGERPRINT".equalsIgnoreCase(tt.getExistingRecordingSource())
+                            && !meaningful(et.getExistingRecordingId())) {
+                        tt.setExistingRecordingId(null);
+                        tt.setExistingRecordingSource(null);
+                    }
+                    tt.setRecordingResolutionStatus(MbContributionItem.RecordingResolutionStatus.SKIPPED);
+                    continue;
+                }
+                // 已完成重检（AUTO_MATCHED / NEEDS_REVIEW / NOT_FOUND）：完整同步结果，含清除过时自动绑定
+                tt.setExistingRecordingId(et.getExistingRecordingId());
+                tt.setExistingRecordingSource(et.getExistingRecordingSource());
+                tt.setRecordingResolutionStatus(et.getRecordingResolutionStatus());
+                tt.setRecordingCandidates(et.getRecordingCandidates());
+            }
+        }
+    }
+
+    private static int reliabilityRank(String reliability) {
+        if ("HIGH".equalsIgnoreCase(reliability)) return 3;
+        if ("MEDIUM".equalsIgnoreCase(reliability)) return 2;
+        if ("LOW".equalsIgnoreCase(reliability)) return 1;
+        return 0;
+    }
+
+    static List<MbContributionItem.SourceUrlEntry> buildSourceEntries(List<ReviewItem.OnlineEvidence> sources,
+                                                                      String artistHint) {
+        record RankedSource(MbContributionItem.SourceUrlEntry entry, int priority, int index) { }
+        Map<String, RankedSource> byCanon = new LinkedHashMap<>();
+        if (sources == null) return List.of();
+        int idx = 0;
         for (ReviewItem.OnlineEvidence ev : sources) {
             if (ev == null || !meaningful(ev.getUrl())) continue;
-            String url = ev.getUrl().trim();
-            if (!seen.add(url)) continue;
+            MusicBrainzUrlNormalizer.NormalizedUrl nu = MusicBrainzUrlNormalizer.normalize(ev.getUrl(), artistHint);
+            if (!nu.isUsableSourceReference()) {
+                // 自动移除无效或纯中间跳转链接
+                continue;
+            }
+            String canon = nu.canonicalUrl();
+            String incomingRel = ev.getReliability();
+            String domain = ev.getDomain();
+            try {
+                String h = java.net.URI.create(canon).getHost();
+                if (h != null && !h.isBlank()) domain = h.toLowerCase(Locale.ROOT);
+            } catch (Exception ignored) {
+            }
+            // 解包后域名可信度若高于原始跳转域名（例如短链/跳转被误标为 LOW），一并按真实目标域名升格
+            String hostRel = com.lux032.musicautotagger.service.llm.WebSearchClient.SourceReliability.of(domain);
+            if (reliabilityRank(hostRel) > reliabilityRank(incomingRel)) {
+                incomingRel = hostRel;
+            }
+
+            RankedSource existing = byCanon.get(canon);
+            if (existing != null) {
+                MbContributionItem.SourceUrlEntry entry = existing.entry();
+                if (reliabilityRank(incomingRel) > reliabilityRank(entry.getReliability())) {
+                    entry.setReliability(incomingRel);
+                    if ("HIGH".equalsIgnoreCase(incomingRel) || "MEDIUM".equalsIgnoreCase(incomingRel)) {
+                        entry.setIncluded(true);
+                    }
+                    if (meaningful(ev.getTitle())) {
+                        entry.setTitle(ev.getTitle());
+                    }
+                } else if (!meaningful(entry.getTitle()) && meaningful(ev.getTitle())) {
+                    entry.setTitle(ev.getTitle());
+                }
+                continue;
+            }
             MbContributionItem.SourceUrlEntry e = new MbContributionItem.SourceUrlEntry();
-            e.setUrl(url);
-            e.setDomain(ev.getDomain());
+            e.setUrl(canon);
+            e.setDomain(domain);
             e.setTitle(ev.getTitle());
-            e.setReliability(ev.getReliability());
-            e.setIncluded("HIGH".equalsIgnoreCase(ev.getReliability()) || "MEDIUM".equalsIgnoreCase(ev.getReliability()));
-            entries.add(e);
+            e.setReliability(incomingRel);
+            e.setIncluded("HIGH".equalsIgnoreCase(incomingRel) || "MEDIUM".equalsIgnoreCase(incomingRel));
+            byCanon.put(canon, new RankedSource(e, nu.sourcePriority(), idx++));
+        }
+        List<RankedSource> ranked = new ArrayList<>(byCanon.values());
+        ranked.sort(java.util.Comparator.comparingInt(RankedSource::priority)
+            .thenComparingInt(RankedSource::index));
+        List<MbContributionItem.SourceUrlEntry> entries = new ArrayList<>(ranked.size());
+        for (RankedSource rs : ranked) {
+            entries.add(rs.entry());
         }
         return entries;
     }
@@ -2140,22 +2675,58 @@ public class MusicBrainzContributionService implements AutoCloseable {
         return null;
     }
 
-    private static String inferMediaFormat(String explicitFormat, String edition, List<Path> files) {
+    private static String inferMediaFormat(String explicitFormat,
+                                           String edition,
+                                           List<ReviewItem.OnlineEvidence> sources,
+                                           List<Path> files) {
         if (meaningful(explicitFormat)) return explicitFormat.trim();
         String combined = (edition == null ? "" : edition.toLowerCase(Locale.ROOT));
-        if (combined.contains("digital") || combined.contains("web") || combined.contains("stream")) {
+        if (combined.contains("digital") || combined.contains("web") || combined.contains("stream") || combined.contains("配信")) {
             return "Digital Media";
         }
-        if (combined.contains("cd")) {
+        if (combined.contains("cd") || combined.contains("初回") || combined.contains("通常盤")) {
             return "CD";
+        }
+        boolean hasDigitalStore = false;
+        boolean hasPhysicalStore = false;
+        if (sources != null) {
+            for (ReviewItem.OnlineEvidence ev : sources) {
+                if (ev == null || !meaningful(ev.getUrl())) continue;
+                // 仅采信 HIGH / MEDIUM 可信来源进行媒介格式推断
+                if (!"HIGH".equalsIgnoreCase(ev.getReliability()) && !"MEDIUM".equalsIgnoreCase(ev.getReliability())) {
+                    continue;
+                }
+                MusicBrainzUrlNormalizer.NormalizedUrl nu = MusicBrainzUrlNormalizer.normalize(ev.getUrl(), null);
+                if (nu.linkTypeId() != null) {
+                    int lt = nu.linkTypeId();
+                    if (lt == MusicBrainzUrlNormalizer.LINK_TYPE_PURCHASE_FOR_DOWNLOAD
+                            || lt == MusicBrainzUrlNormalizer.LINK_TYPE_DOWNLOAD_FOR_FREE
+                            || lt == MusicBrainzUrlNormalizer.LINK_TYPE_STREAMING
+                            || lt == MusicBrainzUrlNormalizer.LINK_TYPE_FREE_STREAMING) {
+                        hasDigitalStore = true;
+                    } else if (lt == MusicBrainzUrlNormalizer.LINK_TYPE_PURCHASE_FOR_MAIL_ORDER) {
+                        // 邮购链接仅证明存在实体发行，不能仅凭此断定就是 CD（可能是黑胶/磁带/BD）
+                        hasPhysicalStore = true;
+                    }
+                }
+            }
+        }
+        if (hasDigitalStore && !hasPhysicalStore) {
+            return "Digital Media";
         }
         if (files != null) {
             for (Path p : files) {
                 String s = p == null ? "" : p.toString().toLowerCase(Locale.ROOT);
-                if (s.contains("web") || s.contains("digital")) return "Digital Media";
+                if (s.contains("web") || s.contains("digital") || s.contains("hires") || s.contains("hi-res")) {
+                    return "Digital Media";
+                }
+                if (s.contains("[cd]") || s.contains("(cd)") || s.contains("cdrip")) {
+                    return "CD";
+                }
             }
         }
-        return "Digital Media";
+        // 缺少可靠证据时宁可留空交由人工确认，不强行编造 Digital Media 或 CD
+        return null;
     }
 
     private DetailView toDetailView(MbContributionItem item) {

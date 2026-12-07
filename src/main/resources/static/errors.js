@@ -122,6 +122,8 @@
         'mb.contribution.kind.unsupported': 'contrib.err.kind.unsupported',
         'mb.contribution.track.not.found': 'contrib.err.track.not.found',
         'mb.contribution.artist.mbid.invalid': 'contrib.err.artist.mbid.invalid',
+        'mb.contribution.label.mbid.invalid': 'contrib.err.label.mbid.invalid',
+        'mb.contribution.recording.mbid.invalid': 'contrib.err.recording.mbid.invalid',
         'tag.writer.unavailable': 'contrib.err.tag.writer.unavailable'
     });
 

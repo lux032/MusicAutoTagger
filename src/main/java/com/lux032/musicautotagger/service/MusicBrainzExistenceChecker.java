@@ -34,9 +34,33 @@ public class MusicBrainzExistenceChecker {
     private static final Pattern NON_ALNUM_KEEP_CJK = Pattern.compile("[^\\p{IsHan}\\p{IsHiragana}\\p{IsKatakana}\\p{IsHangul}a-z0-9]+");
 
     private final MusicBrainzClient mbClient;
+    private final MusicBrainzLabelResolver labelResolver;
+    private final MusicBrainzRecordingMatcher recordingMatcher;
 
     public MusicBrainzExistenceChecker(MusicBrainzClient mbClient) {
         this.mbClient = mbClient;
+        this.labelResolver = new MusicBrainzLabelResolver(mbClient);
+        this.recordingMatcher = new MusicBrainzRecordingMatcher(mbClient);
+    }
+
+    /**
+     * 对拟新建发行版（Case B / Case C）执行只读 Label 实体匹配与 Recording 去重预检，
+     * 优先复用已有 Label MBID，识别先行配信或已有录音候选并交由人工审核。
+     */
+    public void enrichDraftEntityResolutions(MbContributionItem.ReleaseDraft draft)
+            throws IOException, InterruptedException {
+        if (draft == null || mbClient == null) {
+            return;
+        }
+        List<String> labels = MusicBrainzSeedBuilder.splitCompositeLabels(draft.getLabel());
+        if (!labels.isEmpty()) {
+            List<MbContributionItem.LabelResolution> resolvedLabels =
+                labelResolver.resolveAll(labels, draft.getLabelResolutions());
+            draft.setLabelResolutions(resolvedLabels);
+        } else {
+            draft.setLabelResolutions(List.of());
+        }
+        recordingMatcher.matchDraftTracks(draft);
     }
 
     public record CheckResult(
@@ -182,11 +206,18 @@ public class MusicBrainzExistenceChecker {
             }
         }
 
-        // Step 2: Release Group 检索（优先使用已解析 Artist MBID）
+        // Step 2: Release Group 检索（优先使用已解析 Artist MBID；含版本括号时补充检索剥离后缀的专辑名）
         List<MusicBrainzClient.ReleaseGroupSearchHit> rgHits =
             mbClient.searchReleaseGroups(draft.getTitle(), primaryArtistName, primaryArtistMbid, 10);
         if (rgHits.isEmpty() && primaryArtistMbid != null && meaningful(primaryArtistName)) {
             rgHits = mbClient.searchReleaseGroups(draft.getTitle(), primaryArtistName, null, 10);
+        }
+        String strippedTitle = stripEditionSuffix(draft.getTitle());
+        if (rgHits.isEmpty() && meaningful(strippedTitle) && !strippedTitle.equalsIgnoreCase(draft.getTitle().trim())) {
+            rgHits = mbClient.searchReleaseGroups(strippedTitle, primaryArtistName, primaryArtistMbid, 10);
+            if (rgHits.isEmpty() && primaryArtistMbid != null && meaningful(primaryArtistName)) {
+                rgHits = mbClient.searchReleaseGroups(strippedTitle, primaryArtistName, null, 10);
+            }
         }
 
         MusicBrainzClient.ReleaseGroupSearchHit matchedRg = selectBestMatchingReleaseGroup(
@@ -276,7 +307,7 @@ public class MusicBrainzExistenceChecker {
         }
         boolean hasReliableSource = draft.getSourceUrls() != null && draft.getSourceUrls().stream()
             .anyMatch(s -> s != null && meaningful(s.getUrl())
-                && MusicBrainzSeedBuilder.isSafePublicHttpUrl(s.getUrl())
+                && MusicBrainzUrlNormalizer.normalize(s.getUrl(), draft.getAlbumArtist()).isUsableSourceReference()
                 && ("HIGH".equalsIgnoreCase(s.getReliability()) || "MEDIUM".equalsIgnoreCase(s.getReliability())));
         if (!hasReliableSource) {
             return "缺少可公开访问的权威一手来源链接，不自动建议上传";
@@ -315,6 +346,12 @@ public class MusicBrainzExistenceChecker {
         if (hasDistinctMediaFormat(draft.getMediaFormat(), rel.getMediaFormat())) {
             return false;
         }
+        // 仅当同地区（like-for-like）比较且双方均具备完整发行日期、相隔超过 14 天时，才直接视为不同发行版本；
+        // 不同地区或缺失地区时单一搜索结果日期可能是另一区域发行事件，不凭日期差单独判缺失，避免误建重复 Release
+        if (wantCountry != null && wantCountry.equals(relCountry)
+                && hasDistinctFullReleaseDate(draft.getReleaseDate(), rel.getReleaseDate())) {
+            return false;
+        }
         List<Integer> mbDurations = rel.getDurations();
         if (!hasPositiveTargetDurations || mbDurations == null || mbDurations.isEmpty()) {
             return targetTrackCount > 0 && rel.getTrackCount() == targetTrackCount
@@ -322,6 +359,21 @@ public class MusicBrainzExistenceChecker {
                 && !hasDistinctMediaFormat(draft.getMediaFormat(), rel.getMediaFormat());
         }
         return durationsMatch(targetDurations, mbDurations, MAX_AVG_DURATION_DIFF_SEC, MAX_SINGLE_DURATION_DIFF_SEC);
+    }
+
+    private static boolean hasDistinctFullReleaseDate(String draftDate, String relDate) {
+        String nd = MusicBrainzSeedBuilder.normalizeReleaseDate(draftDate);
+        String nr = MusicBrainzSeedBuilder.normalizeReleaseDate(relDate);
+        if (nd == null || nr == null || nd.length() != 10 || nr.length() != 10) {
+            return false;
+        }
+        try {
+            java.time.LocalDate d1 = java.time.LocalDate.parse(nd);
+            java.time.LocalDate d2 = java.time.LocalDate.parse(nr);
+            return Math.abs(java.time.temporal.ChronoUnit.DAYS.between(d1, d2)) > 14;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static String normalizeCatnoKey(String raw) {
