@@ -700,4 +700,90 @@ class MusicBrainzCreditsEnrichmentServiceTest {
             releaseBlock.countDown();
         }
     }
+
+    @Test
+    void nativeModeCreditsEnrichmentBridgesNativeStagesWithoutLeakingRawCodes() throws Exception {
+        MusicConfig cfg = newConfig(tempDir);
+        cfg.setWebSearchProvider("native");
+        Path outAlbum = Files.createDirectories(tempDir.resolve("output/Artist/NativeAlbum"));
+        Path track1File = Files.writeString(outAlbum.resolve("01.flac"), "audio1");
+
+        MusicBrainzClient.ReleaseTrackDetail t1 = new MusicBrainzClient.ReleaseTrackDetail(
+            1, 1, "1", "66666666-6666-4666-8666-666666666671", REC_1, "Native Song", 200_000L,
+            "Sample Artist", List.of("Sample Artist"), null, null, null,
+            List.of(), List.of(), List.of(),
+            List.of(), List.of(), List.of(), true, "C,L,A");
+        MusicBrainzClient.ReleaseDetail detail = new MusicBrainzClient.ReleaseDetail(
+            REL_ID, RG_ID, "NativeAlbum", null, "official", "2025-05-01", "JP", null, null, "album",
+            List.of(), false, "Sample Artist", List.of("Sample Artist"), null, null, null,
+            "Label", "CAT-02", null, null, 1,
+            List.of(new MusicBrainzClient.ReleaseMediumDetail(1, "Digital Media", null, 1, List.of(t1))));
+
+        MusicBrainzClient mbClient = new MusicBrainzClient(cfg) {
+            @Override
+            public Optional<ReleaseDetail> getFullReleaseWithTracklist(String rawReleaseId) {
+                return REL_ID.equals(rawReleaseId) ? Optional.of(detail) : Optional.empty();
+            }
+        };
+
+        WebSearchClient fakeNativeClient = new WebSearchClient() {
+            @Override
+            public boolean hasEnabledEndpoint() { return true; }
+
+            @Override
+            public String name() { return "native"; }
+
+            @Override
+            public SearchResponse search(String systemPrompt, String userPrompt) {
+                return search(systemPrompt, userPrompt, null);
+            }
+
+            @Override
+            public SearchResponse search(String systemPrompt, String userPrompt, ProgressListener progress) {
+                if (progress != null) {
+                    progress.onProgress("NATIVE_SEARCH", 1, 2, 1, "gpt-test");
+                    progress.onProgress("NATIVE_RETRY", 1, 2, 2, "gpt-test");
+                }
+                SearchResponse resp = new SearchResponse();
+                resp.setProvider("native");
+                resp.setModel("gpt-test");
+                resp.setText("{\"tracks\":[]}");
+                return resp;
+            }
+        };
+
+        OnlineIdentificationService realOnlineWithNative = new OnlineIdentificationService(
+            cfg, null, null, null, null, fakeNativeClient);
+        MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
+        MusicBrainzCreditsEnrichmentService svc = new MusicBrainzCreditsEnrichmentService(
+            cfg, mbClient, null, null, realOnlineWithNative, store);
+
+        List<OnlineIdentificationService.SearchProgress> events = new ArrayList<>();
+        var req = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+            REL_ID, outAlbum.toString(), "NativeAlbum",
+            List.of(new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(
+                track1File.toString(), track1File.toString(), REC_1, "Native Song", "C,L,A")),
+            true);
+        svc.enrich(req, events::add);
+
+        List<String> codes = events.stream().map(OnlineIdentificationService.SearchProgress::stageCode).toList();
+        assertFalse(codes.contains("NATIVE_SEARCH"), "不应泄露未映射的底层阶段码 NATIVE_SEARCH: " + codes);
+        assertFalse(codes.contains("NATIVE_RETRY"), "不应泄露未映射的底层阶段码 NATIVE_RETRY: " + codes);
+        assertTrue(codes.contains("CREDITS_NATIVE_SEARCH"), "应上报 CREDITS_NATIVE_SEARCH: " + codes);
+        assertTrue(codes.contains("CREDITS_NATIVE_RETRY"), "应上报 CREDITS_NATIVE_RETRY: " + codes);
+        assertTrue(codes.contains("CREDITS_VERIFYING"), "应上报 CREDITS_VERIFYING: " + codes);
+
+        OnlineIdentificationService.SearchProgress searchEv = events.stream()
+            .filter(e -> "CREDITS_NATIVE_SEARCH".equals(e.stageCode())).findFirst().orElseThrow();
+        assertEquals(1, searchEv.current());
+        assertEquals(2, searchEv.total());
+        assertEquals(45, searchEv.percent());
+
+        OnlineIdentificationService.SearchProgress retryEv = events.stream()
+            .filter(e -> "CREDITS_NATIVE_RETRY".equals(e.stageCode())).findFirst().orElseThrow();
+        assertEquals(1, retryEv.current());
+        assertEquals(2, retryEv.total());
+        assertEquals(2, retryEv.citations());
+        assertEquals(50, retryEv.percent());
+    }
 }

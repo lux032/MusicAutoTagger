@@ -107,12 +107,13 @@
 
     function stageText(task) {
         if (!task) return '';
-        const code = task.stageCode || 'QUEUED';
+        const code = task.stageCode || (task.status === 'RUNNING' ? 'RUNNING' : 'QUEUED');
         const cur = Number(task.stageCurrent) || 0;
         const tot = Number(task.stageTotal) || 0;
         const cit = Number(task.citationsCount) || 0;
         const files = Number(task.fileCount) || 0;
         switch (code) {
+            case 'QUEUED': return t('sq.stage.QUEUED');
             case 'COLLECTING': return tf('sq.stage.COLLECTING', files || tot || 0);
             case 'ROUND1_QUERIES': return t('sq.stage.ROUND1_QUERIES');
             case 'ROUND1_WEB_SEARCH': return tf('sq.stage.ROUND1_WEB_SEARCH', cur, tot || 1, cit);
@@ -129,6 +130,8 @@
             case 'ROUND2_MATCHING': return t('sq.stage.ROUND2_MATCHING');
             case 'MB_CREDITS_FETCH_MB': return t('sq.stage.MB_CREDITS_FETCH_MB');
             case 'CREDITS_ALBUM_SEARCH': return tf('sq.stage.CREDITS_ALBUM_SEARCH', cur || 1, tot || 1, cit);
+            case 'CREDITS_NATIVE_SEARCH': return tf('sq.stage.CREDITS_NATIVE_SEARCH', cur || 1, tot || 1);
+            case 'CREDITS_NATIVE_RETRY': return tf('sq.stage.CREDITS_NATIVE_RETRY', cur || 1, cit || 1);
             case 'CREDITS_FETCHING': return tf('sq.stage.CREDITS_FETCHING', cur || 1, tot || 1);
             case 'CREDITS_GAP_FILL': return tf('sq.stage.CREDITS_GAP_FILL', cur || 1, tot || 1);
             case 'CREDITS_VERIFYING': return t('sq.stage.CREDITS_VERIFYING');
@@ -140,7 +143,7 @@
             case 'COVER_AI_SEARCH': return t('sq.stage.COVER_AI_SEARCH');
             case 'COVER_DOWNLOADING': return tf('sq.stage.COVER_DOWNLOADING', cur, tot || 1);
             case 'COVER_DONE': return t('sq.stage.COVER_DONE');
-            default: return t('sq.stage.QUEUED');
+            default: return task.status === 'RUNNING' ? t('sq.stage.RUNNING') : t('sq.stage.QUEUED');
         }
     }
 

@@ -204,7 +204,8 @@ public class OnlineIdentificationService implements AutoCloseable {
                 progress.onProgress("CREDITS_ALBUM_SEARCH", 1, 1, 0, candidate.getTitle());
             }
             String creditPrompt = buildNativeCreditsFollowUpPrompt(candidate, mbExistingByPath, localHintsByPath);
-            WebSearchClient.SearchResponse creditResp = client.search(SYSTEM, creditPrompt, progress);
+            WebSearchClient.SearchResponse creditResp = client.search(SYSTEM, creditPrompt,
+                bridgeNativeCreditsProgress(progress));
             checkInterrupted();
             addCitationsToPool(citationPool, creditResp.getCitations());
             if (progress != null) {
@@ -448,7 +449,7 @@ public class OnlineIdentificationService implements AutoCloseable {
                         best.getTitle(), itemId, files.size(), true);
                     String creditPrompt = buildNativeCreditsFollowUpPrompt(best);
                     WebSearchClient.SearchResponse creditResp = client.search(SYSTEM, creditPrompt,
-                        bridgeClientProgress(progress, 2, itemId, files.size(), true));
+                        bridgeNativeCreditsProgress(bridgeEnrichmentProgress(progress, itemId, files.size())));
                     checkInterrupted();
                     lastResponse = creditResp;
                     addCitationsToPool(citationPoolByCanon, creditResp.getCitations());
@@ -554,6 +555,18 @@ public class OnlineIdentificationService implements AutoCloseable {
         };
     }
 
+    private static WebSearchClient.ProgressListener bridgeNativeCreditsProgress(WebSearchClient.ProgressListener delegate) {
+        if (delegate == null) return null;
+        return (stage, current, total, citations, detail) -> {
+            String mapped = switch (stage == null ? "" : stage) {
+                case "NATIVE_RETRY" -> "CREDITS_NATIVE_RETRY";
+                case "NATIVE_SEARCH" -> "CREDITS_NATIVE_SEARCH";
+                default -> (stage == null || stage.isBlank()) ? "CREDITS_NATIVE_SEARCH" : stage;
+            };
+            delegate.onProgress(mapped, current, total, citations, detail);
+        };
+    }
+
     private WebSearchClient.ProgressListener bridgeEnrichmentProgress(SearchProgressListener progress,
                                                                       String itemId, int fileCount) {
         if (progress == null) return null;
@@ -561,6 +574,8 @@ public class OnlineIdentificationService implements AutoCloseable {
             int pct = switch (stage) {
                 case "CREDITS_ALBUM_SEARCH" -> 82;
                 case "CREDITS_FETCHING" -> 87;
+                case "CREDITS_NATIVE_SEARCH" -> 88;
+                case "CREDITS_NATIVE_RETRY" -> 90;
                 case "CREDITS_GAP_FILL" -> 91;
                 case "CREDITS_VERIFYING" -> 95;
                 default -> 90;

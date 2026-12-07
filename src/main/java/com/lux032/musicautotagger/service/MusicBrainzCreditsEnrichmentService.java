@@ -309,6 +309,8 @@ public class MusicBrainzCreditsEnrichmentService {
         WebSearchClient.ProgressListener enrichProgress = (stage, cur, tot, cit, det) -> {
             int pct = switch (stage) {
                 case "CREDITS_ALBUM_SEARCH" -> 30;
+                case "CREDITS_NATIVE_SEARCH" -> 45;
+                case "CREDITS_NATIVE_RETRY" -> 50;
                 case "CREDITS_FETCHING" -> 48;
                 case "CREDITS_GAP_FILL" -> 62;
                 case "CREDITS_VERIFYING" -> 74;
