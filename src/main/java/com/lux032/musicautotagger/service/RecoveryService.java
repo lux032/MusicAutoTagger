@@ -543,6 +543,7 @@ public class RecoveryService implements AutoCloseable {
         }
         LogCollector.addLog("INFO", "手动重新识别（普通识别）：已提交 " + label + "（" + files.size() + " 个文件）");
         return executor.submit(() -> {
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
             String taskId = UUID.randomUUID().toString();
             Path workRoot = resolveWorkRoot().resolve("reidentify-" + taskId);
             boolean waitingForReview = false;
@@ -609,6 +610,7 @@ public class RecoveryService implements AutoCloseable {
                 } catch (IOException cleanupErr) {
                     log.warn("清理重新识别暂存目录失败: {}", cleanupErr.getMessage());
                 }
+            }
             }
         });
     }
@@ -731,8 +733,10 @@ public class RecoveryService implements AutoCloseable {
                 return item;
             }
             Set<String> inherit = trackArtistFallbacks == null ? Set.of() : new LinkedHashSet<>(trackArtistFallbacks);
-            return archiveLocalTags(item, source, revision, album, artist, artists, trackArtists, inherit,
-                duplicatePolicy, null, false, true);
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
+                return archiveLocalTags(item, source, revision, album, artist, artists, trackArtists, inherit,
+                    duplicatePolicy, null, false, true);
+            }
         } finally {
             runningPaths.remove(runningKey);
         }
@@ -1062,9 +1066,11 @@ public class RecoveryService implements AutoCloseable {
                                                            boolean confirmNoCover,
                                                            Map<String, ReviewItem.TrackCreditsOverride> manualTrackCredits,
                                                            Map<String, String> entityMbidOverrides) throws IOException {
-        return confirmOnlineCandidateInternal(itemId, candidateId, albumTitle, albumArtist, releaseDate, edition,
-            archiveDirectoryName, selectedCoverSha256, null, duplicatePolicy, manualAlbumArtists,
-            confirmNoCover, true, manualTrackCredits, entityMbidOverrides);
+        try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
+            return confirmOnlineCandidateInternal(itemId, candidateId, albumTitle, albumArtist, releaseDate, edition,
+                archiveDirectoryName, selectedCoverSha256, null, duplicatePolicy, manualAlbumArtists,
+                confirmNoCover, true, manualTrackCredits, entityMbidOverrides);
+        }
     }
 
     public void setContributionService(MusicBrainzContributionService contributionService) {
@@ -3127,7 +3133,11 @@ public class RecoveryService implements AutoCloseable {
         job.updatedAt = job.createdAt;
         jobs.put(job.id, job);
 
-        executor.submit(() -> runJob(job, target, key));
+        executor.submit(() -> {
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
+                runJob(job, target, key);
+            }
+        });
         return job.id;
     }
 

@@ -523,3 +523,26 @@ mb.contribution.autoCheckAfterArchive=true
 # Get your user key at https://acoustid.org/api-key (leave blank to disable AcoustID submission)
 acoustid.userApiKey=
 acoustid.submitApiUrl=https://api.acoustid.org/v2/submit
+
+# ========================================
+# Telegram Bot Push Notifications (Optional)
+# ========================================
+
+# Enable one-way plain-text Telegram Bot notifications for automated background monitoring
+telegram.enabled=false
+# Bot Token from @BotFather (masked in Web UI)
+telegram.botToken=
+# Target Chat ID (user ID, negative group ID, or @channel_username)
+telegram.chatId=
+# Optional supergroup topic thread ID (integer, leave blank if not used)
+telegram.messageThreadId=
+# Optional custom Telegram Bot API base URL (default: https://api.telegram.org)
+telegram.apiBaseUrl=https://api.telegram.org
+# Send messages silently without notification sound
+telegram.disableNotification=false
+# Per-category toggles (all hot-reloadable without restart)
+telegram.notify.success=true
+telegram.notify.review=true
+telegram.notify.failure=true
+telegram.notify.error=true
+

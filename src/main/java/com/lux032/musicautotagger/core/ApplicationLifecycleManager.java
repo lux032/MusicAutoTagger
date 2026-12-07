@@ -70,6 +70,7 @@ public class ApplicationLifecycleManager {
     private ProcessedRecordService processedRecordService;
     private MusicBrainzContributionService contributionService;
     private MusicBrainzCreditsEnrichmentService creditsEnrichmentService;
+    private TelegramNotificationService telegramNotificationService;
     
     public ApplicationLifecycleManager(MusicConfig config) {
         this(config, Paths.get("config.properties"),
@@ -170,13 +171,16 @@ public class ApplicationLifecycleManager {
         coverArtService.setFileSystemUtils(fileSystemUtils);
         
         log.info(I18nUtil.getMessage("app.init.album.batch.processor"));
+        telegramNotificationService = new TelegramNotificationService(config);
         albumBatchProcessor = new AlbumBatchProcessor(config, folderAlbumCache, tagWriter, processedLogger, coverArtService);
         albumBatchProcessor.setMusicBrainzClient(musicBrainzClient);
+        albumBatchProcessor.setTelegramNotificationService(telegramNotificationService);
 
         // 待人工确认队列（阶段六 #18/#19）
         // 队列本身总是初始化（否则重启后已有条目永远无人能处理），
         // 是否把新的未确定专辑放进去则由 review.enabled 控制。
         reviewQueueService = new ReviewQueueService(config);
+        reviewQueueService.setTelegramNotificationService(telegramNotificationService);
         reviewResolutionService = new ReviewResolutionService(
             config,
             reviewQueueService,
@@ -200,6 +204,7 @@ public class ApplicationLifecycleManager {
         
         log.info(I18nUtil.getMessage("app.init.failed.file.handler"));
         failedFileHandler = new FailedFileHandler(config, tagWriter, coverArtService, processedLogger, fileSystemUtils);
+        failedFileHandler.setTelegramNotificationService(telegramNotificationService);
         albumBatchProcessor.setFailedFileHandler(failedFileHandler);
         
         log.info(I18nUtil.getMessage("app.init.audio.file.processor"));
@@ -218,6 +223,7 @@ public class ApplicationLifecycleManager {
             folderAlbumCache
         );
         audioFileProcessorService.setReviewQueueService(reviewQueueService);
+        audioFileProcessorService.setTelegramNotificationService(telegramNotificationService);
 
         // 历史记录的封面回填（设置面板里手动触发，不自动跑）
         coverBackfillService = new CoverBackfillService(processedLogger, musicBrainzClient, coverArtService);
@@ -270,6 +276,7 @@ public class ApplicationLifecycleManager {
         // Level 4: 初始化文件监控服务
         log.info(I18nUtil.getMessage("app.init.file.monitor"));
         fileMonitor = new FileMonitorService(config, processedLogger);
+        fileMonitor.setTelegramNotificationService(telegramNotificationService);
         fileMonitor.setFileReadyCallbackWithResult(audioFileProcessorService::processAudioFile);
         fileMonitor.setAutoProcessingSkipPredicate(file -> {
             java.io.File albumRoot = fileSystemUtils.getAlbumRootDirectory(file);
@@ -367,6 +374,7 @@ public class ApplicationLifecycleManager {
     private void cleanupPartialInitialization() {
         servicesInitialized = false;
         closeQuietly("文件监控服务", () -> { if (fileMonitor != null) fileMonitor.stop(); });
+        closeQuietly("Telegram 通知服务", () -> { if (telegramNotificationService != null) telegramNotificationService.shutdown(); });
         closeQuietly("封面回填服务", () -> { if (coverBackfillService != null) coverBackfillService.shutdown(); });
         closeQuietly("缺封面服务", () -> { if (coverMissingService != null) coverMissingService.close(); });
         closeQuietly("恢复与在线搜索服务", () -> { if (recoveryService != null) recoveryService.close(); });
@@ -553,6 +561,11 @@ public class ApplicationLifecycleManager {
         closeQuietly("专辑批处理刷盘", () -> {
             if (albumBatchProcessor != null) {
                 albumBatchProcessor.processAllPendingFilesBeforeShutdown();
+            }
+        });
+        closeQuietly("Telegram 通知服务", () -> {
+            if (telegramNotificationService != null) {
+                telegramNotificationService.shutdown();
             }
         });
 

@@ -36,7 +36,9 @@ public class LyricsBackfillService implements AutoCloseable {
         catch (Exception e) { running = false; message = "failed: " + e.getMessage(); return true; }
         executor.submit(() -> {
             worker = Thread.currentThread();
-            try { run(preview, paths); }
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
+                run(preview, paths);
+            }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             catch (Exception e) { synchronized (this) { message = "failed: " + e.getMessage(); } }
             finally {

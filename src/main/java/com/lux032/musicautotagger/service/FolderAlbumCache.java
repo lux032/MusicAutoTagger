@@ -2063,6 +2063,8 @@ public class FolderAlbumCache {
         private Object metadata; // MusicBrainzClient.MusicMetadata
         private final byte[] coverArtData;
         private final long addTime;
+        /** 记录入队时是否处于手动操作静默上下文，避免手动重新识别曲目混入自动批处理通知。 */
+        private final boolean telegramSuppressed;
         
         public PendingFile(File audioFile, File processingFile, java.nio.file.Path processingTempDir,
                            Object metadata, byte[] coverArtData) {
@@ -2072,6 +2074,7 @@ public class FolderAlbumCache {
             this.metadata = metadata;
             this.coverArtData = coverArtData;
             this.addTime = System.currentTimeMillis();
+            this.telegramSuppressed = TelegramNotificationService.isSuppressed();
         }
     }
     

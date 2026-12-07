@@ -70,7 +70,11 @@ public final class AlbumArtistRefreshService implements AutoCloseable {
         phase = "scanning";
         scanned = total = updated = unchanged = skipped = failed = filesUpdated = readErrors = 0;
         current = lastIssue = lastIssueAlbum = "";
-        executor.execute(this::run);
+        executor.execute(() -> {
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
+                run();
+            }
+        });
         return true;
     }
 

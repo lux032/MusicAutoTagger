@@ -657,6 +657,7 @@
                         <button class="tab-btn" data-tab="tab-apis" onclick="switchTab('tab-apis')" data-i18n="settings.tab.apis">识别</button>
                         <button class="tab-btn" data-tab="tab-database" onclick="switchTab('tab-database')" data-i18n="settings.tab.database">数据库</button>
                         <button class="tab-btn" data-tab="tab-proxy" onclick="switchTab('tab-proxy')" data-i18n="settings.tab.proxy">代理</button>
+                        <button class="tab-btn" data-tab="tab-notifications" onclick="switchTab('tab-notifications')" data-i18n="settings.tab.notifications">通知</button>
                         <button class="tab-btn" data-tab="tab-advanced" onclick="switchTab('tab-advanced')" data-i18n="settings.tab.advanced">高级</button>
                     </nav>
                     <div class="modal-card">
@@ -1122,6 +1123,72 @@
                                     <label for="cfgProxyPassword" data-i18n="config.proxy.password">代理密码</label>
                                     <input id="cfgProxyPassword" type="password">
                                 </div>
+                            </div>
+                        </div>
+
+                        <div class="tab-panel" id="tab-notifications">
+                            <div class="form-section-title" data-i18n="settings.section.telegram">Telegram 推送通知</div>
+                            <p class="settings-note" data-i18n="settings.telegram.desc">仅推送后台自动监控的整理结果与待处理提醒（纯文本单向推送，不含交互与面板链接；Web 面板手动操作静默不推送）。所有选项保存后立即生效，无需重启。</p>
+                            <div class="form-grid" style="margin-top: 12px;">
+                                <div class="form-row checkbox-row">
+                                    <input id="cfgTelegramEnabled" type="checkbox">
+                                    <label for="cfgTelegramEnabled" data-i18n="settings.telegram.enabled">启用 Telegram 通知</label>
+                                </div>
+                                <div class="form-row checkbox-row">
+                                    <input id="cfgTelegramDisableNotification" type="checkbox">
+                                    <label for="cfgTelegramDisableNotification" data-i18n="settings.telegram.disableNotification">静音发送（关闭提示音）</label>
+                                </div>
+                                <div class="form-row">
+                                    <label for="cfgTelegramBotToken" class="label-with-tip">
+                                        <span data-i18n="settings.telegram.botToken">Bot Token</span>
+                                        <span class="info-tip" data-i18n-aria="aria.info" aria-label="Info">!
+                                            <span class="tip-text" data-i18n="settings.telegram.botToken.tip">已保存的 Token 会以掩码显示；若更换自定义 API 地址来源，需重新填写 Token。</span>
+                                        </span>
+                                    </label>
+                                    <input id="cfgTelegramBotToken" type="password" data-i18n-placeholder="settings.telegram.botToken.placeholder" placeholder="从 @BotFather 获取的 Token">
+                                </div>
+                                <div class="form-row">
+                                    <label for="cfgTelegramChatId" data-i18n="settings.telegram.chatId">Chat ID</label>
+                                    <input id="cfgTelegramChatId" type="text" data-i18n-placeholder="settings.telegram.chatId.placeholder" placeholder="例如 123456789 或 -1001234567890">
+                                </div>
+                                <div class="form-row">
+                                    <label for="cfgTelegramMessageThreadId" data-i18n="settings.telegram.messageThreadId">群组话题 ID（可选）</label>
+                                    <input id="cfgTelegramMessageThreadId" type="text" inputmode="numeric" data-i18n-placeholder="settings.telegram.messageThreadId.placeholder" placeholder="超级群组 Topic ID（纯整数，可留空）">
+                                </div>
+                                <div class="form-row">
+                                    <label for="cfgTelegramApiBaseUrl" class="label-with-tip">
+                                        <span data-i18n="settings.telegram.apiBaseUrl">自定义 API Base URL（可选）</span>
+                                        <span class="info-tip" data-i18n-aria="aria.info" aria-label="Info">!
+                                            <span class="tip-text" data-i18n="settings.telegram.apiBaseUrl.tip">默认使用 https://api.telegram.org，并自动复用全局代理设置；如需反代可填入自定义地址。</span>
+                                        </span>
+                                    </label>
+                                    <input id="cfgTelegramApiBaseUrl" type="text" data-i18n-placeholder="settings.telegram.apiBaseUrl.placeholder" placeholder="https://api.telegram.org">
+                                </div>
+                            </div>
+
+                            <div class="form-section-title" data-i18n="settings.telegram.events.title">推送事件开关</div>
+                            <div class="form-grid">
+                                <div class="form-row checkbox-row">
+                                    <input id="cfgTelegramNotifySuccess" type="checkbox">
+                                    <label for="cfgTelegramNotifySuccess" data-i18n="settings.telegram.notifySuccess">整理完成（专辑按目录汇总推送 / 单曲单独推送）</label>
+                                </div>
+                                <div class="form-row checkbox-row">
+                                    <input id="cfgTelegramNotifyReview" type="checkbox">
+                                    <label for="cfgTelegramNotifyReview" data-i18n="settings.telegram.notifyReview">需要人工确认（专辑未定 / 锁定缺曲 / 缺少封面）</label>
+                                </div>
+                                <div class="form-row checkbox-row">
+                                    <input id="cfgTelegramNotifyFailure" type="checkbox">
+                                    <label for="cfgTelegramNotifyFailure" data-i18n="settings.telegram.notifyFailure">识别失败或部分识别隔离（移入 failed / partial 目录）</label>
+                                </div>
+                                <div class="form-row checkbox-row">
+                                    <input id="cfgTelegramNotifyError" type="checkbox">
+                                    <label for="cfgTelegramNotifyError" data-i18n="settings.telegram.notifyError">运行与重试异常（重试耗尽 / 处理异常 / 监控线程故障）</label>
+                                </div>
+                            </div>
+
+                            <div style="margin-top: 16px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                                <button type="button" class="btn ghost" id="testTelegramBtn" onclick="testTelegramNotification()" data-i18n="settings.telegram.test.btn">发送测试消息</button>
+                                <span id="telegramTestStatus" class="tool-status" role="status" aria-live="polite" style="margin-top: 0;"></span>
                             </div>
                         </div>
 
@@ -2608,6 +2675,16 @@
                 document.getElementById('cfgProxyPort').value = cfg.proxyPort ?? '';
                 document.getElementById('cfgProxyUsername').value = cfg.proxyUsername || '';
                 document.getElementById('cfgProxyPassword').value = cfg.proxyPassword || '';
+                document.getElementById('cfgTelegramEnabled').checked = !!cfg.telegramEnabled;
+                document.getElementById('cfgTelegramBotToken').value = cfg.telegramBotToken || '';
+                document.getElementById('cfgTelegramChatId').value = cfg.telegramChatId || '';
+                document.getElementById('cfgTelegramMessageThreadId').value = cfg.telegramMessageThreadId || '';
+                document.getElementById('cfgTelegramApiBaseUrl').value = cfg.telegramApiBaseUrl || '';
+                document.getElementById('cfgTelegramDisableNotification').checked = !!cfg.telegramDisableNotification;
+                document.getElementById('cfgTelegramNotifySuccess').checked = cfg.telegramNotifySuccess !== false;
+                document.getElementById('cfgTelegramNotifyReview').checked = cfg.telegramNotifyReview !== false;
+                document.getElementById('cfgTelegramNotifyFailure').checked = cfg.telegramNotifyFailure !== false;
+                document.getElementById('cfgTelegramNotifyError').checked = cfg.telegramNotifyError !== false;
                 document.getElementById('cfgLanguage').value = cfg.language || 'en_US';
                 document.getElementById('cfgExportLyricsToFile').checked = !!cfg.exportLyricsToFile;
                 document.getElementById('cfgCollapseAlbumArtistToVariousArtists').checked = !!cfg.collapseAlbumArtistToVariousArtists;
@@ -2700,6 +2777,16 @@
                     proxyPort: getNumberValue('cfgProxyPort'),
                     proxyUsername: getValue('cfgProxyUsername'),
                     proxyPassword: getValue('cfgProxyPassword'),
+                    telegramEnabled: document.getElementById('cfgTelegramEnabled').checked,
+                    telegramBotToken: getValue('cfgTelegramBotToken'),
+                    telegramChatId: getValue('cfgTelegramChatId'),
+                    telegramMessageThreadId: getValue('cfgTelegramMessageThreadId'),
+                    telegramApiBaseUrl: getValue('cfgTelegramApiBaseUrl'),
+                    telegramDisableNotification: document.getElementById('cfgTelegramDisableNotification').checked,
+                    telegramNotifySuccess: document.getElementById('cfgTelegramNotifySuccess').checked,
+                    telegramNotifyReview: document.getElementById('cfgTelegramNotifyReview').checked,
+                    telegramNotifyFailure: document.getElementById('cfgTelegramNotifyFailure').checked,
+                    telegramNotifyError: document.getElementById('cfgTelegramNotifyError').checked,
                     language: getValue('cfgLanguage'),
                     exportLyricsToFile: document.getElementById('cfgExportLyricsToFile').checked,
                     collapseAlbumArtistToVariousArtists: document.getElementById('cfgCollapseAlbumArtistToVariousArtists').checked,
@@ -2738,10 +2825,17 @@
                             updateConfigStatus(t('config.error.formats'), true);
                         } else if (data.error === 'secret.required.on.endpoint.change') {
                             updateConfigStatus(t('setup.error.secret.reentry'), true);
+                        } else if (data.error === 'telegram.err.invalid.api.url'
+                            || data.error === 'telegram.err.invalid.thread.id'
+                            || data.error === 'telegram.err.missing.credentials') {
+                            updateConfigStatus(t(data.error), true);
                         } else {
                             updateConfigStatus(t('config.save.failed'), true);
                         }
                         return;
+                    }
+                    if (data.config && Object.prototype.hasOwnProperty.call(data.config, 'telegramBotToken')) {
+                        document.getElementById('cfgTelegramBotToken').value = data.config.telegramBotToken || '';
                     }
                     updateConfigStatus(t('config.save.success.restart'), false);
                     refreshSetupStatusBanner();
@@ -2749,6 +2843,44 @@
                     loadContributionsStats();
                 } catch (err) {
                     updateConfigStatus(t('config.save.failed'), true);
+                }
+            });
+        }
+
+        async function testTelegramNotification() {
+            const statusEl = document.getElementById('telegramTestStatus');
+            const setStatus = (msg, isError) => {
+                if (!statusEl) return;
+                statusEl.textContent = msg || '';
+                statusEl.style.color = isError ? 'var(--danger)' : 'var(--ok)';
+            };
+            return withButtonLock('testTelegram', 'testTelegramBtn', async () => {
+                setStatus(t('settings.telegram.test.sending'), false);
+                const payload = {
+                    telegramBotToken: getValue('cfgTelegramBotToken'),
+                    telegramChatId: getValue('cfgTelegramChatId'),
+                    telegramMessageThreadId: getValue('cfgTelegramMessageThreadId'),
+                    telegramApiBaseUrl: getValue('cfgTelegramApiBaseUrl'),
+                    telegramDisableNotification: document.getElementById('cfgTelegramDisableNotification').checked
+                };
+                try {
+                    const response = await authFetch('/api/config/telegram/test', {
+                        method: 'POST',
+                        body: JSON.stringify(payload)
+                    });
+                    const data = await response.json();
+                    if (response.ok && data.ok) {
+                        setStatus(data.message || t('settings.telegram.test.ok'), false);
+                    } else if (data.error === 'secret.required.on.endpoint.change') {
+                        setStatus(t('setup.error.secret.reentry'), true);
+                    } else if (data.error && (data.error.startsWith('telegram.err.'))) {
+                        setStatus(t(data.error), true);
+                    } else {
+                        const detail = data.message || data.error || ('HTTP ' + response.status);
+                        setStatus(tf('settings.telegram.test.failed', detail), true);
+                    }
+                } catch (err) {
+                    setStatus(tf('settings.telegram.test.failed', err.message || 'Network error'), true);
                 }
             });
         }

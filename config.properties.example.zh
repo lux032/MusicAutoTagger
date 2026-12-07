@@ -470,3 +470,26 @@ mb.contribution.autoCheckAfterArchive=true
 # AcoustID 个人用户提交 Key（用于可选的 /v2/submit 声纹提交，在 https://acoustid.org/api-key 获取；留空不启用声纹提交）
 acoustid.userApiKey=
 acoustid.submitApiUrl=https://api.acoustid.org/v2/submit
+
+# ========================================
+# Telegram Bot 单向消息通知（可选）
+# ========================================
+
+# 是否启用后台自动监控的 Telegram Bot 纯文本推送通知（支持热生效，无需重启）
+telegram.enabled=false
+# 从 @BotFather 获取的 Bot Token（Web 面板会掩码保护）
+telegram.botToken=
+# 接收通知的 Chat ID（私聊数字 ID、群组负数 ID 或 @频道名）
+telegram.chatId=
+# 可选：超级群组话题 ID（message_thread_id，纯整数；留空表示不指定）
+telegram.messageThreadId=
+# 可选：自定义 Telegram Bot API 地址（反代场景可用，默认 https://api.telegram.org）
+telegram.apiBaseUrl=https://api.telegram.org
+# 静音发送（不触发提示音）
+telegram.disableNotification=false
+# 分类事件开关（均支持无重启热生效）
+telegram.notify.success=true
+telegram.notify.review=true
+telegram.notify.failure=true
+telegram.notify.error=true
+

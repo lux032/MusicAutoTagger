@@ -81,13 +81,19 @@ public class AudioFileProcessorService {
         this.reviewQueueService = reviewQueueService;
     }
 
+    private TelegramNotificationService telegramNotificationService;
+
+    public void setTelegramNotificationService(TelegramNotificationService telegramNotificationService) {
+        this.telegramNotificationService = telegramNotificationService;
+    }
+
     /**
      * 从 partial/failed 隔离目录手动重试。
      * 显式传入整张专辑的根目录，确保多碟子目录也作为同一个文件夹处理。
      */
     public ProcessResult processRecoveryFile(File audioFile, File albumRootDir) {
         recoveryAlbumRoot.set(albumRootDir);
-        try {
+        try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
             return processAudioFile(audioFile);
         } finally {
             recoveryAlbumRoot.remove();
@@ -859,7 +865,17 @@ public class AudioFileProcessorService {
                     }
                 }
                 log.info("散落文件保底处理：直接写入元数据（随缘模式）");
-                albumBatchProcessor.processAndWriteFile(processingAudioFile, originalAudioFile, detailedMetadata, coverArtData, false);
+                boolean written = albumBatchProcessor.processAndWriteFile(
+                    processingAudioFile, originalAudioFile, detailedMetadata, coverArtData, false);
+                if (written && telegramNotificationService != null && !tagWriter.isOutputRootOverridden()) {
+                    telegramNotificationService.notifyLooseTrackSuccess(
+                        detailedMetadata.getTitle() != null && !detailedMetadata.getTitle().isBlank()
+                            ? detailedMetadata.getTitle() : originalAudioFile.getName(),
+                        detailedMetadata.getArtist(),
+                        detailedMetadata.getAlbum(),
+                        TelegramNotificationService.ArchiveSource.LOOSE_TRACK
+                    );
+                }
             } else if (writtenWithLock) {
                 // 已在 4.9 按锁定专辑写入
             } else if (folderAlbumCache.isFolderCoverMissing(folderPath)) {
@@ -996,6 +1012,11 @@ public class AudioFileProcessorService {
                 log.info("已将异常失败文件记录到数据库: {}", originalAudioFile.getName());
             } catch (Exception recordError) {
                 log.error("记录异常失败文件到数据库失败: {} - {}", originalAudioFile.getName(), recordError.getMessage());
+            }
+
+            if (telegramNotificationService != null && !tagWriter.isOutputRootOverridden()) {
+                telegramNotificationService.notifyProcessingException(
+                    originalAudioFile.getName(), originalAudioFile.getAbsolutePath(), e);
             }
 
             return ProcessResult.PERMANENT_FAIL; // 返回永久失败避免重试（非网络问题）

@@ -75,6 +75,16 @@ public final class ConfigFieldSpec {
         register(map, "recovery.workDirectory", "", true, true, null, null);
         register(map, "recovery.trashDirectory", "data/recovery-trash", true, true, null, null);
         register(map, "recovery.trash.retentionDays", "7", false, false, -1.0, 365.0);
+        register(map, "telegram.enabled", "false", false, false, null, null);
+        register(map, "telegram.botToken", "", false, false, null, null);
+        register(map, "telegram.chatId", "", false, false, null, null);
+        register(map, "telegram.messageThreadId", "", false, false, null, null);
+        register(map, "telegram.apiBaseUrl", "https://api.telegram.org", false, false, null, null);
+        register(map, "telegram.disableNotification", "false", false, false, null, null);
+        register(map, "telegram.notify.success", "true", false, false, null, null);
+        register(map, "telegram.notify.review", "true", false, false, null, null);
+        register(map, "telegram.notify.failure", "true", false, false, null, null);
+        register(map, "telegram.notify.error", "true", false, false, null, null);
         SPECS = Collections.unmodifiableMap(map);
     }
 

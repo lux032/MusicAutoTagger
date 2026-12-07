@@ -302,6 +302,7 @@ public class ReviewResolutionService {
      */
     public ReviewItem confirmCandidate(String id, String releaseId, String releaseGroupId)
             throws ResolutionException {
+        try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
         synchronized (itemLock(id)) {
             ReviewItem item = requirePending(id);
 
@@ -381,6 +382,7 @@ public class ReviewResolutionService {
             finish(item, result, ReviewItem.Status.CONFIRMED, "人工确认: " + albumTitle);
             return item;
         }
+        }
     }
 
     // ==================== 动作 B：按「MB 未收录」归档 ====================
@@ -389,6 +391,7 @@ public class ReviewResolutionService {
      * 人工确认「MusicBrainz 里确实没有这张专辑」，按合成信息归档，标记为未验证。
      */
     public ReviewItem archiveAsUnverified(String id) throws ResolutionException {
+        try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
         synchronized (itemLock(id)) {
             ReviewItem item = requirePending(id);
 
@@ -418,6 +421,7 @@ public class ReviewResolutionService {
             finish(item, result, ReviewItem.Status.ARCHIVED_UNVERIFIED,
                 "人工按 MusicBrainz 未收录归档（verified=false）");
             return item;
+        }
         }
     }
 

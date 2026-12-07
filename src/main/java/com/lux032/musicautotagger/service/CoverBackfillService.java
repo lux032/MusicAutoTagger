@@ -94,7 +94,7 @@ public class CoverBackfillService {
         finishedAt = 0;
 
         executor.submit(() -> {
-            try {
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
                 runBackfill();
             } catch (Exception e) {
                 log.error("封面回填异常终止", e);

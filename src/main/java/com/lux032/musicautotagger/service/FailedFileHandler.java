@@ -64,6 +64,11 @@ public class FailedFileHandler {
     private final RecoveryOriginRegistry originRegistry;
     private final ArchiveDuplicateDetector duplicateDetector;
     private final LlmArtistSplitter artistSplitter;
+    private volatile TelegramNotificationService telegramNotificationService;
+
+    public void setTelegramNotificationService(TelegramNotificationService telegramNotificationService) {
+        this.telegramNotificationService = telegramNotificationService;
+    }
     
     public FailedFileHandler(MusicConfig config, TagWriterService tagWriter,
                              CoverArtService coverArtService, ProcessedFileLogger processedLogger,
@@ -1280,6 +1285,28 @@ public class FailedFileHandler {
             null,
             oldTarget
         );
+
+        TelegramNotificationService notifier = this.telegramNotificationService;
+        if (notifier != null) {
+            if (partialResult == PartialHandlingResult.ARCHIVED) {
+                com.lux032.musicautotagger.model.MusicMetadata tags = archived[0] != null
+                    ? tagWriter.readTags(archived[0].toFile()) : tagWriter.readTags(audioFile);
+                String title = tags != null && tags.getTitle() != null && !tags.getTitle().isBlank()
+                    ? tags.getTitle() : audioFile.getName();
+                String artist = tags != null ? tags.getArtist() : null;
+                String album = tags != null ? tags.getAlbum() : null;
+                notifier.notifyLooseTrackSuccess(title, artist, album,
+                    TelegramNotificationService.ArchiveSource.LLM_AUTO);
+            } else if (partialResult == PartialHandlingResult.STORED) {
+                notifier.notifyQuarantined(audioFile.getName(), audioFile.getAbsolutePath(), false,
+                    TelegramNotificationService.FailureBucket.PARTIAL,
+                    "telegram.notify.failure.reason.partial");
+            } else {
+                notifier.notifyQuarantined(audioFile.getName(), audioFile.getAbsolutePath(), false,
+                    TelegramNotificationService.FailureBucket.FAILED,
+                    "telegram.notify.failure.reason.unmatched");
+            }
+        }
     }
     
     /**
@@ -1308,6 +1335,57 @@ public class FailedFileHandler {
 
         // 标记整个专辑根目录下的所有文件为"已处理"，避免继续识别
         markAlbumAsProcessed(albumRootDir, "识别失败 - 整个专辑");
+
+        TelegramNotificationService notifier = this.telegramNotificationService;
+        if (notifier != null) {
+            if (partialResult == PartialHandlingResult.ARCHIVED) {
+                List<File> archivedFiles = new ArrayList<>();
+                File archivedDir = archived[0] != null ? archived[0].toFile() : null;
+                if (archivedDir != null && archivedDir.isDirectory()) {
+                    fileSystemUtils.collectAudioFilesForMarking(archivedDir, archivedFiles);
+                } else if (archivedDir != null && archivedDir.isFile()) {
+                    archivedFiles.add(archivedDir);
+                }
+                if (archivedFiles.isEmpty()) {
+                    fileSystemUtils.collectAudioFilesForMarking(albumRootDir, archivedFiles);
+                }
+                int count = Math.max(1, archivedFiles.size());
+                String albumTitle = archivedDir != null && archivedDir.isDirectory()
+                    ? archivedDir.getName() : albumRootDir.getName();
+                String albumArtist = archivedDir != null && archivedDir.isDirectory() && archivedDir.getParentFile() != null
+                    ? archivedDir.getParentFile().getName() : null;
+                if (!archivedFiles.isEmpty()) {
+                    com.lux032.musicautotagger.model.MusicMetadata sampleTags = tagWriter.readTags(archivedFiles.get(0));
+                    if (sampleTags != null) {
+                        if (sampleTags.getAlbum() != null && !sampleTags.getAlbum().isBlank()) {
+                            albumTitle = sampleTags.getAlbum();
+                        }
+                        if (sampleTags.getAlbumArtist() != null && !sampleTags.getAlbumArtist().isBlank()) {
+                            albumArtist = sampleTags.getAlbumArtist();
+                        } else if (sampleTags.getArtist() != null && !sampleTags.getArtist().isBlank()) {
+                            albumArtist = sampleTags.getArtist();
+                        }
+                    }
+                }
+                notifier.recordAlbumTrackOutcome(
+                    albumRootDir.getAbsolutePath(),
+                    albumTitle,
+                    albumArtist,
+                    TelegramNotificationService.ArchiveSource.LLM_AUTO,
+                    count,
+                    0,
+                    true
+                );
+            } else if (partialResult == PartialHandlingResult.STORED) {
+                notifier.notifyQuarantined(albumRootDir.getName(), albumRootDir.getAbsolutePath(), true,
+                    TelegramNotificationService.FailureBucket.PARTIAL,
+                    "telegram.notify.failure.reason.partial");
+            } else {
+                notifier.notifyQuarantined(albumRootDir.getName(), albumRootDir.getAbsolutePath(), true,
+                    TelegramNotificationService.FailureBucket.FAILED,
+                    "telegram.notify.failure.reason.unmatched");
+            }
+        }
     }
 }
 

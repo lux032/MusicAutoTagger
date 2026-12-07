@@ -304,6 +304,7 @@ public class WebServer {
 
         configServlet = new ConfigServlet(config, configPath);
         servletHandler.addServlet(new ServletHolder(configServlet), "/api/config");
+        servletHandler.addServlet(new ServletHolder(configServlet), "/api/config/telegram/test");
 
         llmProviderServlet = new LlmProviderServlet(config);
         servletHandler.addServlet(new ServletHolder(llmProviderServlet), "/api/llm/providers/*");

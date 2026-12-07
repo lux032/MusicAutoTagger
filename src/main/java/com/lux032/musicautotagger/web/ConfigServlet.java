@@ -180,7 +180,17 @@ public class ConfigServlet extends HttpServlet {
             Map.entry("reviewStagingDirectory", "review.stagingDirectory"),
             Map.entry("recoveryWorkDirectory", "recovery.workDirectory"),
             Map.entry("recoveryTrashDirectory", "recovery.trashDirectory"),
-            Map.entry("recoveryTrashRetentionDays", "recovery.trash.retentionDays")
+            Map.entry("recoveryTrashRetentionDays", "recovery.trash.retentionDays"),
+            Map.entry("telegramEnabled", "telegram.enabled"),
+            Map.entry("telegramBotToken", "telegram.botToken"),
+            Map.entry("telegramChatId", "telegram.chatId"),
+            Map.entry("telegramMessageThreadId", "telegram.messageThreadId"),
+            Map.entry("telegramApiBaseUrl", "telegram.apiBaseUrl"),
+            Map.entry("telegramDisableNotification", "telegram.disableNotification"),
+            Map.entry("telegramNotifySuccess", "telegram.notify.success"),
+            Map.entry("telegramNotifyReview", "telegram.notify.review"),
+            Map.entry("telegramNotifyFailure", "telegram.notify.failure"),
+            Map.entry("telegramNotifyError", "telegram.notify.error")
         );
         this.absolutePathFields = Set.of(
             "monitorDirectory",
@@ -201,7 +211,8 @@ public class ConfigServlet extends HttpServlet {
             "proxyPassword",
             "acoustIdApiKey",
             "acoustIdUserApiKey",
-            "tavilyApiKey"
+            "tavilyApiKey",
+            "telegramBotToken"
         );
     }
 
@@ -215,6 +226,108 @@ public class ConfigServlet extends HttpServlet {
         resp.setCharacterEncoding("UTF-8");
         resp.setStatus(HttpServletResponse.SC_OK);
         resp.getWriter().write(gson.toJson(payload));
+    }
+
+    @Override
+    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        if (!isCsrfValid(req)) {
+            respondJson(resp, HttpServletResponse.SC_FORBIDDEN, Map.of("error", "csrf.invalid"));
+            return;
+        }
+        String servletPath = req.getServletPath() == null ? "" : req.getServletPath();
+        String pathInfo = req.getPathInfo() == null ? "" : req.getPathInfo();
+        String fullPath = servletPath + pathInfo;
+        if (!fullPath.endsWith("/telegram/test")) {
+            respondJson(resp, HttpServletResponse.SC_NOT_FOUND, Map.of("error", "not.found"));
+            return;
+        }
+
+        Map<String, Object> body = readBodyAsMap(req);
+        Map<String, Object> safeBody = body == null ? Map.of() : body;
+        MusicConfig.TelegramSettings saved = config.getTelegramSettings();
+
+        String rawApiUrl = safeBody.containsKey("telegramApiBaseUrl")
+            ? asString(safeBody.get("telegramApiBaseUrl")) : saved.apiBaseUrl();
+        String effectiveApiUrl;
+        try {
+            effectiveApiUrl = com.lux032.musicautotagger.service.TelegramNotificationService
+                .normalizeAndValidateApiBaseUrl(rawApiUrl);
+        } catch (IllegalArgumentException e) {
+            throwValidation("telegram.err.invalid.api.url", "telegramApiBaseUrl");
+            return;
+        }
+
+        String rawThreadId = safeBody.containsKey("telegramMessageThreadId")
+            ? asString(safeBody.get("telegramMessageThreadId")) : saved.messageThreadId();
+        try {
+            com.lux032.musicautotagger.service.TelegramNotificationService.parseMessageThreadId(rawThreadId);
+        } catch (IllegalArgumentException e) {
+            throwValidation("telegram.err.invalid.thread.id", "telegramMessageThreadId");
+            return;
+        }
+
+        String effectiveToken;
+        if (!safeBody.containsKey("telegramBotToken")) {
+            if (isSet(saved.botToken())
+                && !com.lux032.musicautotagger.util.OutboundUrlValidator.sameOrigin(saved.apiBaseUrl(), effectiveApiUrl)) {
+                throwValidation("secret.required.on.endpoint.change", "telegramBotToken");
+                return;
+            }
+            effectiveToken = saved.botToken();
+        } else {
+            String incomingToken = asString(safeBody.get("telegramBotToken"));
+            String trimmedToken = incomingToken == null ? "" : incomingToken.trim();
+            if (SECRET_MASK.equals(trimmedToken)) {
+                if (isSet(saved.botToken())
+                    && !com.lux032.musicautotagger.util.OutboundUrlValidator.sameOrigin(saved.apiBaseUrl(), effectiveApiUrl)) {
+                    throwValidation("secret.required.on.endpoint.change", "telegramBotToken");
+                    return;
+                }
+                effectiveToken = saved.botToken();
+            } else {
+                effectiveToken = trimmedToken;
+            }
+        }
+
+        String effectiveChatId = safeBody.containsKey("telegramChatId")
+            ? (asString(safeBody.get("telegramChatId")) == null ? "" : asString(safeBody.get("telegramChatId")).trim())
+            : saved.chatId();
+        boolean effectiveSilent = safeBody.containsKey("telegramDisableNotification")
+            ? parseBooleanLoose(safeBody.get("telegramDisableNotification"), saved.disableNotification())
+            : saved.disableNotification();
+
+        MusicConfig.TelegramSettings candidate = new MusicConfig.TelegramSettings(
+            true,
+            effectiveToken,
+            effectiveChatId,
+            rawThreadId == null ? "" : rawThreadId.trim(),
+            effectiveApiUrl,
+            effectiveSilent,
+            saved.notifySuccess(),
+            saved.notifyReview(),
+            saved.notifyFailure(),
+            saved.notifyError()
+        );
+
+        com.lux032.musicautotagger.service.TelegramNotificationService.TestResult result =
+            com.lux032.musicautotagger.service.TelegramNotificationService.sendTestMessageOnce(config, candidate);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ok", result.ok());
+        payload.put("message", result.message());
+        if (result.httpStatus() > 0) {
+            payload.put("httpStatus", result.httpStatus());
+        }
+        respondJson(resp, result.ok() ? HttpServletResponse.SC_OK : HttpServletResponse.SC_BAD_REQUEST, payload);
+    }
+
+    private boolean parseBooleanLoose(Object raw, boolean fallback) {
+        if (raw instanceof Boolean b) {
+            return b;
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            return Boolean.parseBoolean(s.trim());
+        }
+        return fallback;
     }
 
     @Override
@@ -366,8 +479,47 @@ public class ConfigServlet extends HttpServlet {
         rejectIfChanged(safeBody, "recoveryWorkDirectory", config.getRecoveryWorkDirectory());
         rejectIfChanged(safeBody, "recoveryTrashDirectory", config.getRecoveryTrashDirectory());
         handleInteger(safeBody, updates, propertyUpdates, "recoveryTrashRetentionDays");
+        handleBoolean(safeBody, updates, propertyUpdates, "telegramEnabled");
+        handleString(safeBody, updates, propertyUpdates, "telegramBotToken", false);
+        handleString(safeBody, updates, propertyUpdates, "telegramChatId", false);
+        handleString(safeBody, updates, propertyUpdates, "telegramMessageThreadId", false);
+        handleString(safeBody, updates, propertyUpdates, "telegramApiBaseUrl", false);
+        handleBoolean(safeBody, updates, propertyUpdates, "telegramDisableNotification");
+        handleBoolean(safeBody, updates, propertyUpdates, "telegramNotifySuccess");
+        handleBoolean(safeBody, updates, propertyUpdates, "telegramNotifyReview");
+        handleBoolean(safeBody, updates, propertyUpdates, "telegramNotifyFailure");
+        handleBoolean(safeBody, updates, propertyUpdates, "telegramNotifyError");
+
+        if (updates.containsKey("telegramBotToken")) {
+            String tok = (String) updates.get("telegramBotToken");
+            if (tok != null && !tok.isEmpty()
+                && !com.lux032.musicautotagger.service.TelegramNotificationService.isValidBotTokenFormat(tok)) {
+                throwValidation("telegram.err.missing.credentials", "telegramBotToken");
+            }
+        }
+        if (updates.containsKey("telegramMessageThreadId")) {
+            String rawThreadId = (String) updates.get("telegramMessageThreadId");
+            try {
+                com.lux032.musicautotagger.service.TelegramNotificationService.parseMessageThreadId(rawThreadId);
+            } catch (IllegalArgumentException e) {
+                throwValidation("telegram.err.invalid.thread.id", "telegramMessageThreadId");
+            }
+        }
+        if (updates.containsKey("telegramApiBaseUrl")) {
+            String rawApiUrl = (String) updates.get("telegramApiBaseUrl");
+            try {
+                String normalized = com.lux032.musicautotagger.service.TelegramNotificationService
+                    .normalizeAndValidateApiBaseUrl(rawApiUrl);
+                updates.put("telegramApiBaseUrl", normalized);
+                propertyUpdates.put(propertyKeys.get("telegramApiBaseUrl"), normalized);
+            } catch (IllegalArgumentException e) {
+                throwValidation("telegram.err.invalid.api.url", "telegramApiBaseUrl");
+            }
+        }
 
         // 防掩码密钥外泄：若修改了目标端点 URL / Host / Port 且当前已存有配对密钥，则不允许继续沿用掩码密钥
+        enforceSecretReentryOnUrlChange(updates, "telegramApiBaseUrl", config.getTelegramApiBaseUrl(),
+            "telegramBotToken", config.getTelegramBotToken());
         enforceSecretReentryOnUrlChange(updates, "acoustIdApiUrl", config.getAcoustIdApiUrl(),
             "acoustIdApiKey", config.getAcoustIdApiKey());
         enforceSecretReentryOnUrlChange(updates, "acoustIdSubmitApiUrl", config.getAcoustIdSubmitApiUrl(),
@@ -498,6 +650,18 @@ public class ConfigServlet extends HttpServlet {
         data.put("recoveryWorkDirectory", config.getRecoveryWorkDirectory());
         data.put("recoveryTrashDirectory", config.getRecoveryTrashDirectory());
         data.put("recoveryTrashRetentionDays", config.getRecoveryTrashRetentionDays());
+        MusicConfig.TelegramSettings tg = config.getTelegramSettings();
+        data.put("telegramEnabled", tg.enabled());
+        data.put("telegramBotToken", maskSecret(tg.botToken()));
+        data.put("telegramBotTokenSet", isSet(tg.botToken()));
+        data.put("telegramChatId", tg.chatId());
+        data.put("telegramMessageThreadId", tg.messageThreadId());
+        data.put("telegramApiBaseUrl", tg.apiBaseUrl());
+        data.put("telegramDisableNotification", tg.disableNotification());
+        data.put("telegramNotifySuccess", tg.notifySuccess());
+        data.put("telegramNotifyReview", tg.notifyReview());
+        data.put("telegramNotifyFailure", tg.notifyFailure());
+        data.put("telegramNotifyError", tg.notifyError());
         // 叠加已落盘等待重启生效的值，让配置面板展示最新保存结果，同时保证运行中的活态 MusicConfig 不被篡改
         for (Map.Entry<String, Object> pending : pendingRestartValues.entrySet()) {
             String key = pending.getKey();
@@ -947,6 +1111,29 @@ public class ConfigServlet extends HttpServlet {
             // handleInteger 不做范围校验，而这里是直接 setter，会绕过配置文件加载时的 -1..365 限制
             int retention = (Integer) updates.get("recoveryTrashRetentionDays");
             config.setRecoveryTrashRetentionDays(Math.max(-1, Math.min(365, retention)));
+        }
+        if (updates.containsKey("telegramEnabled")
+                || updates.containsKey("telegramBotToken")
+                || updates.containsKey("telegramChatId")
+                || updates.containsKey("telegramMessageThreadId")
+                || updates.containsKey("telegramApiBaseUrl")
+                || updates.containsKey("telegramDisableNotification")
+                || updates.containsKey("telegramNotifySuccess")
+                || updates.containsKey("telegramNotifyReview")
+                || updates.containsKey("telegramNotifyFailure")
+                || updates.containsKey("telegramNotifyError")) {
+            config.updateTelegramSettings(
+                updates.containsKey("telegramEnabled") ? (Boolean) updates.get("telegramEnabled") : null,
+                updates.containsKey("telegramBotToken"), (String) updates.get("telegramBotToken"),
+                updates.containsKey("telegramChatId"), (String) updates.get("telegramChatId"),
+                updates.containsKey("telegramMessageThreadId"), (String) updates.get("telegramMessageThreadId"),
+                updates.containsKey("telegramApiBaseUrl"), (String) updates.get("telegramApiBaseUrl"),
+                updates.containsKey("telegramDisableNotification") ? (Boolean) updates.get("telegramDisableNotification") : null,
+                updates.containsKey("telegramNotifySuccess") ? (Boolean) updates.get("telegramNotifySuccess") : null,
+                updates.containsKey("telegramNotifyReview") ? (Boolean) updates.get("telegramNotifyReview") : null,
+                updates.containsKey("telegramNotifyFailure") ? (Boolean) updates.get("telegramNotifyFailure") : null,
+                updates.containsKey("telegramNotifyError") ? (Boolean) updates.get("telegramNotifyError") : null
+            );
         }
     }
 

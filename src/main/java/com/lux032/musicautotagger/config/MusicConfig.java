@@ -382,6 +382,146 @@ public class MusicConfig {
     private int recoveryTrashRetentionDays;
     private String recoveryTrashDirectory;
 
+    // Telegram 单向推送通知配置（不可变快照，支持无重启原子热更新）
+    public static final String DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org";
+
+    public record TelegramSettings(
+        boolean enabled,
+        String botToken,
+        String chatId,
+        String messageThreadId,
+        String apiBaseUrl,
+        boolean disableNotification,
+        boolean notifySuccess,
+        boolean notifyReview,
+        boolean notifyFailure,
+        boolean notifyError
+    ) {
+        public TelegramSettings {
+            botToken = botToken == null ? "" : botToken.trim();
+            chatId = chatId == null ? "" : chatId.trim();
+            messageThreadId = messageThreadId == null ? "" : messageThreadId.trim();
+            apiBaseUrl = (apiBaseUrl == null || apiBaseUrl.isBlank())
+                ? DEFAULT_TELEGRAM_API_BASE_URL : stripTrailingSlash(apiBaseUrl.trim());
+        }
+
+        public static TelegramSettings defaults() {
+            return new TelegramSettings(
+                false, "", "", "", DEFAULT_TELEGRAM_API_BASE_URL,
+                false, true, true, true, true);
+        }
+
+        private static String stripTrailingSlash(String url) {
+            int end = url.length();
+            while (end > 0 && url.charAt(end - 1) == '/') {
+                end--;
+            }
+            return end == 0 ? DEFAULT_TELEGRAM_API_BASE_URL : url.substring(0, end);
+        }
+
+        @Override
+        public String toString() {
+            return "TelegramSettings[enabled=" + enabled
+                + ", botToken=" + (botToken.isEmpty() ? "<empty>" : "***REDACTED***")
+                + ", chatId=" + chatId
+                + ", messageThreadId=" + messageThreadId
+                + ", apiBaseUrl=" + apiBaseUrl
+                + ", disableNotification=" + disableNotification
+                + ", notifySuccess=" + notifySuccess
+                + ", notifyReview=" + notifyReview
+                + ", notifyFailure=" + notifyFailure
+                + ", notifyError=" + notifyError + "]";
+        }
+    }
+
+    @ToString.Exclude
+    private volatile TelegramSettings telegramSettings = TelegramSettings.defaults();
+
+    public TelegramSettings getTelegramSettings() {
+        TelegramSettings s = this.telegramSettings;
+        return s != null ? s : TelegramSettings.defaults();
+    }
+
+    public boolean isTelegramEnabled() { return getTelegramSettings().enabled(); }
+    public String getTelegramBotToken() { return getTelegramSettings().botToken(); }
+    public String getTelegramChatId() { return getTelegramSettings().chatId(); }
+    public String getTelegramMessageThreadId() { return getTelegramSettings().messageThreadId(); }
+    public String getTelegramApiBaseUrl() { return getTelegramSettings().apiBaseUrl(); }
+    public boolean isTelegramDisableNotification() { return getTelegramSettings().disableNotification(); }
+    public boolean isTelegramNotifySuccess() { return getTelegramSettings().notifySuccess(); }
+    public boolean isTelegramNotifyReview() { return getTelegramSettings().notifyReview(); }
+    public boolean isTelegramNotifyFailure() { return getTelegramSettings().notifyFailure(); }
+    public boolean isTelegramNotifyError() { return getTelegramSettings().notifyError(); }
+
+    public synchronized void setTelegramEnabled(boolean enabled) {
+        updateTelegramSettings(enabled, false, null, false, null, false, null, false, null, null, null, null, null, null);
+    }
+
+    public synchronized void setTelegramBotToken(String botToken) {
+        updateTelegramSettings(null, true, botToken, false, null, false, null, false, null, null, null, null, null, null);
+    }
+
+    public synchronized void setTelegramChatId(String chatId) {
+        updateTelegramSettings(null, false, null, true, chatId, false, null, false, null, null, null, null, null, null);
+    }
+
+    public synchronized void setTelegramMessageThreadId(String messageThreadId) {
+        updateTelegramSettings(null, false, null, false, null, true, messageThreadId, false, null, null, null, null, null, null);
+    }
+
+    public synchronized void setTelegramApiBaseUrl(String apiBaseUrl) {
+        updateTelegramSettings(null, false, null, false, null, false, null, true, apiBaseUrl, null, null, null, null, null);
+    }
+
+    public synchronized void setTelegramDisableNotification(boolean disableNotification) {
+        updateTelegramSettings(null, false, null, false, null, false, null, false, null, disableNotification, null, null, null, null);
+    }
+
+    public synchronized void setTelegramNotifySuccess(boolean notifySuccess) {
+        updateTelegramSettings(null, false, null, false, null, false, null, false, null, null, notifySuccess, null, null, null);
+    }
+
+    public synchronized void setTelegramNotifyReview(boolean notifyReview) {
+        updateTelegramSettings(null, false, null, false, null, false, null, false, null, null, null, notifyReview, null, null);
+    }
+
+    public synchronized void setTelegramNotifyFailure(boolean notifyFailure) {
+        updateTelegramSettings(null, false, null, false, null, false, null, false, null, null, null, null, notifyFailure, null);
+    }
+
+    public synchronized void setTelegramNotifyError(boolean notifyError) {
+        updateTelegramSettings(null, false, null, false, null, false, null, false, null, null, null, null, null, notifyError);
+    }
+
+    /** 原子发布 Telegram 通知配置快照，防止热更新期间并发线程读到新端点 + 旧 Token 等半更新状态。 */
+    public synchronized TelegramSettings updateTelegramSettings(
+            Boolean enabled,
+            boolean hasBotToken, String botToken,
+            boolean hasChatId, String chatId,
+            boolean hasMessageThreadId, String messageThreadId,
+            boolean hasApiBaseUrl, String apiBaseUrl,
+            Boolean disableNotification,
+            Boolean notifySuccess,
+            Boolean notifyReview,
+            Boolean notifyFailure,
+            Boolean notifyError) {
+        TelegramSettings cur = getTelegramSettings();
+        TelegramSettings next = new TelegramSettings(
+            enabled != null ? enabled : cur.enabled(),
+            hasBotToken ? botToken : cur.botToken(),
+            hasChatId ? chatId : cur.chatId(),
+            hasMessageThreadId ? messageThreadId : cur.messageThreadId(),
+            hasApiBaseUrl ? apiBaseUrl : cur.apiBaseUrl(),
+            disableNotification != null ? disableNotification : cur.disableNotification(),
+            notifySuccess != null ? notifySuccess : cur.notifySuccess(),
+            notifyReview != null ? notifyReview : cur.notifyReview(),
+            notifyFailure != null ? notifyFailure : cur.notifyFailure(),
+            notifyError != null ? notifyError : cur.notifyError()
+        );
+        this.telegramSettings = next;
+        return next;
+    }
+
     private static MusicConfig instance;
     
     private MusicConfig() {
@@ -502,6 +642,7 @@ public class MusicConfig {
         this.recoveryWorkDirectory = null;
         this.recoveryTrashRetentionDays = 7;
         this.recoveryTrashDirectory = "data/recovery-trash";
+        this.telegramSettings = TelegramSettings.defaults();
 
     }
     
@@ -1042,6 +1183,33 @@ public class MusicConfig {
                     this.partialMinTagCoverage, 0.0, 1.0, "file.partial.minTagCoverage");
             }
 
+            // 加载 Telegram 单向通知配置
+            boolean tgEnabled = props.containsKey("telegram.enabled")
+                ? Boolean.parseBoolean(props.getProperty("telegram.enabled", "false").trim())
+                : false;
+            String tgBotToken = props.getProperty("telegram.botToken", "").trim();
+            String tgChatId = props.getProperty("telegram.chatId", "").trim();
+            String tgThreadId = props.getProperty("telegram.messageThreadId", "").trim();
+            String tgApiBaseUrl = props.getProperty("telegram.apiBaseUrl", DEFAULT_TELEGRAM_API_BASE_URL).trim();
+            boolean tgDisableNotification = props.containsKey("telegram.disableNotification")
+                ? Boolean.parseBoolean(props.getProperty("telegram.disableNotification", "false").trim())
+                : false;
+            boolean tgNotifySuccess = props.containsKey("telegram.notify.success")
+                ? Boolean.parseBoolean(props.getProperty("telegram.notify.success", "true").trim())
+                : true;
+            boolean tgNotifyReview = props.containsKey("telegram.notify.review")
+                ? Boolean.parseBoolean(props.getProperty("telegram.notify.review", "true").trim())
+                : true;
+            boolean tgNotifyFailure = props.containsKey("telegram.notify.failure")
+                ? Boolean.parseBoolean(props.getProperty("telegram.notify.failure", "true").trim())
+                : true;
+            boolean tgNotifyError = props.containsKey("telegram.notify.error")
+                ? Boolean.parseBoolean(props.getProperty("telegram.notify.error", "true").trim())
+                : true;
+            this.telegramSettings = new TelegramSettings(
+                tgEnabled, tgBotToken, tgChatId, tgThreadId, tgApiBaseUrl,
+                tgDisableNotification, tgNotifySuccess, tgNotifyReview, tgNotifyFailure, tgNotifyError);
+
             System.out.println("Configuration file loaded successfully");
             if (proxyEnabled) {
                 System.out.println("HTTP proxy enabled: " + proxyHost + ":" + proxyPort);
@@ -1313,6 +1481,17 @@ public class MusicConfig {
             props.setProperty("recovery.trashDirectory", recoveryTrashDirectory);
         }
         props.setProperty("recovery.trash.retentionDays", String.valueOf(recoveryTrashRetentionDays));
+        TelegramSettings tg = getTelegramSettings();
+        props.setProperty("telegram.enabled", String.valueOf(tg.enabled()));
+        props.setProperty("telegram.botToken", tg.botToken());
+        props.setProperty("telegram.chatId", tg.chatId());
+        props.setProperty("telegram.messageThreadId", tg.messageThreadId());
+        props.setProperty("telegram.apiBaseUrl", tg.apiBaseUrl());
+        props.setProperty("telegram.disableNotification", String.valueOf(tg.disableNotification()));
+        props.setProperty("telegram.notify.success", String.valueOf(tg.notifySuccess()));
+        props.setProperty("telegram.notify.review", String.valueOf(tg.notifyReview()));
+        props.setProperty("telegram.notify.failure", String.valueOf(tg.notifyFailure()));
+        props.setProperty("telegram.notify.error", String.valueOf(tg.notifyError()));
 
         try (FileOutputStream fos = new FileOutputStream(configPath.toFile())) {
             props.store(fos, "Auto-generated by MusicAutoTagger");

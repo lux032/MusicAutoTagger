@@ -36,7 +36,55 @@ public class FileMonitorService {
     private final Object admissionLock = new Object();
     private final Object processingLock = new Object();
     private final Map<File, RuntimeException> unrecordedFailures = new ConcurrentHashMap<>();
+    private final Set<String> manualRequeuedPaths = ConcurrentHashMap.newKeySet();
+    private volatile TelegramNotificationService telegramNotificationService;
     private volatile Predicate<File> autoProcessingSkipPredicate;
+
+    public void setTelegramNotificationService(TelegramNotificationService telegramNotificationService) {
+        this.telegramNotificationService = telegramNotificationService;
+    }
+
+    /** 仅冲刷在主队列、重试队列与稳定性检查集合中均无在途曲目的专辑聚合摘要，避免重试中的专辑被提前拆包。 */
+    private void flushInactivePendingAlbums() {
+        TelegramNotificationService notifier = this.telegramNotificationService;
+        if (notifier == null || !notifier.isSuccessCategoryEnabled()) {
+            return;
+        }
+        Set<String> activeFolders = new HashSet<>();
+        FileSystemUtils fsUtils = new FileSystemUtils(config);
+        for (File queued : fileQueue) {
+            addActiveFolderCandidates(activeFolders, queued, fsUtils);
+        }
+        for (FailedFile failed : failedFileQueue) {
+            if (failed != null) {
+                addActiveFolderCandidates(activeFolders, failed.getFile(), fsUtils);
+            }
+        }
+        for (String pathStr : activeQueuedPaths) {
+            if (pathStr != null && !pathStr.isBlank()) {
+                addActiveFolderCandidates(activeFolders, new File(pathStr), fsUtils);
+            }
+        }
+        notifier.flushPendingAlbumsExcept(activeFolders);
+    }
+
+    private static void addActiveFolderCandidates(Set<String> activeFolders, File file, FileSystemUtils fsUtils) {
+        if (file == null) {
+            return;
+        }
+        File parent = file.getParentFile();
+        if (parent != null) {
+            activeFolders.add(parent.getAbsolutePath());
+        }
+        try {
+            File albumRoot = fsUtils.getAlbumRootDirectory(file);
+            if (albumRoot != null) {
+                activeFolders.add(albumRoot.getAbsolutePath());
+            }
+        } catch (Exception ignored) {
+            // fallback to parent already added
+        }
+    }
     private volatile boolean closed;
     private volatile boolean running;
     private volatile boolean paused;  // 暂停状态标志
@@ -444,6 +492,7 @@ public class FileMonitorService {
                 if (file == null) {
                     logReviewSkips(reviewSkipped);
                     reviewSkipped = 0;
+                    flushInactivePendingAlbums();
                     continue;
                 }
                 activeQueuedPaths.remove(file.toPath().toAbsolutePath().normalize().toString());
@@ -502,6 +551,9 @@ public class FileMonitorService {
                 if (failedFileQueue.isEmpty()) {
                     logReviewSkips(reviewSkipped);
                     reviewSkipped = 0;
+                    if (fileQueue.isEmpty()) {
+                        flushInactivePendingAlbums();
+                    }
                     // 队列为空时才等待
                     Thread.sleep(1000);
                     continue;
@@ -528,7 +580,16 @@ public class FileMonitorService {
                             } else if (failedFile.getRetryCount() >= maxFileRetries) {
                                 log.warn(I18nUtil.getMessage("monitor.retry.max.reached"),
                                     failedFile.getFile().getName(), maxFileRetries);
+                                String retryKey = failedFile.getFile().toPath().toAbsolutePath().normalize().toString();
+                                boolean manuallyRequeued = manualRequeuedPaths.remove(retryKey);
                                 moveToFailedDirectory(failedFile.getFile());
+                                TelegramNotificationService notifier = this.telegramNotificationService;
+                                if (notifier != null && !manuallyRequeued) {
+                                    notifier.notifyRetryExhausted(
+                                        failedFile.getFile().getName(),
+                                        failedFile.getFile().getAbsolutePath(),
+                                        maxFileRetries);
+                                }
                             } else {
                                 log.info(I18nUtil.getMessage("monitor.processing.retry.queue"), failedFileQueue.size() + 1);
                                 if (failedFile.getRetryCount() > 0) {
@@ -733,6 +794,7 @@ public class FileMonitorService {
                 processedFiles.remove(path.toString());
                 processedFiles.remove(key);
                 if (activeQueuedPaths.add(key)) {
+                    manualRequeuedPaths.add(key);
                     fileQueue.offer(path.toFile());
                     queued++;
                 }
@@ -800,6 +862,10 @@ public class FileMonitorService {
                     log.error("Monitor task={} file={} mainQueue={} retryQueue={} heap max={} total={} free={}",
                         task, file, fileQueue.size(), failedFileQueue.size(), rt.maxMemory(), rt.totalMemory(), rt.freeMemory(), failure);
                     LogCollector.addLog("ERROR", "Monitor task " + task + " exited: " + failure.getClass().getName());
+                    TelegramNotificationService notifier = this.telegramNotificationService;
+                    if (notifier != null) {
+                        notifier.notifyMonitorTaskFaulted(task, failure);
+                    }
                 } catch (RuntimeException | Error loggingFailure) {
                     // State is published first; logging under memory pressure is best effort.
                 }
@@ -853,16 +919,43 @@ public class FileMonitorService {
         String relative = getRelativePathFromMonitorDir(file);
         health.update(task, "PROCESSING", relative, "processing", null);
         MonitorTaskHealth.bind(stage -> health.update(task, "PROCESSING", relative, stage, null));
+        String normalizedKey = file.toPath().toAbsolutePath().normalize().toString();
+        boolean manuallyRequeued = manualRequeuedPaths.remove(normalizedKey);
         try {
             try {
-                ProcessResult result = Objects.requireNonNull(notifyFileReadyWithResult(file), "Null processing result");
-                if (running && !Thread.currentThread().isInterrupted() && result.shouldRetry())
+                ProcessResult result;
+                if (manuallyRequeued) {
+                    try (AutoCloseable ignored = TelegramNotificationService.suppressCurrentThread()) {
+                        result = Objects.requireNonNull(notifyFileReadyWithResult(file), "Null processing result");
+                    } catch (RuntimeException re) {
+                        throw re;
+                    } catch (Exception ex) {
+                        throw new RuntimeException(ex);
+                    }
+                } else {
+                    result = Objects.requireNonNull(notifyFileReadyWithResult(file), "Null processing result");
+                }
+                if (running && !Thread.currentThread().isInterrupted() && result.shouldRetry()) {
+                    if (manuallyRequeued) {
+                        manualRequeuedPaths.add(normalizedKey);
+                    }
                     addToFailedQueue(file, retryCount + (result.shouldIncrementRetryCount() ? 1 : 0));
+                }
             } finally {
                 MonitorTaskHealth.clear();
             }
         } catch (RuntimeException e) {
-            if (running && !Thread.currentThread().isInterrupted()) recordFileFailure(file, e);
+            if (running && !Thread.currentThread().isInterrupted()) {
+                if (manuallyRequeued) {
+                    try (AutoCloseable ignored = TelegramNotificationService.suppressCurrentThread()) {
+                        recordFileFailure(file, e);
+                    } catch (Exception ignoredClose) {
+                        // no-op
+                    }
+                } else {
+                    recordFileFailure(file, e);
+                }
+            }
         } catch (Error e) {
             synchronized (admissionLock) {
                 health.update(task, "FAULTED", relative,
@@ -890,6 +983,10 @@ public class FileMonitorService {
         try {
             log.error("File processing failed: {}", file, failure);
             LogCollector.addLog("ERROR", "File processing failed: " + file.getName());
+            TelegramNotificationService notifier = this.telegramNotificationService;
+            if (notifier != null) {
+                notifier.notifyProcessingException(file.getName(), file.getAbsolutePath(), failure);
+            }
         } catch (RuntimeException loggingFailure) { /* do not mask processing outcome */ }
     }
 

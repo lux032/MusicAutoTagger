@@ -170,6 +170,7 @@ public class CoverMissingService implements AutoCloseable {
     public ReviewItem applyCover(String id, String selectedCoverSha256,
                                  RecoveryService.DuplicatePolicy duplicatePolicy)
             throws ReviewResolutionService.ResolutionException, IOException {
+        try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
         synchronized (itemLock(id)) {
             ReviewItem item = requirePendingMissingCover(id);
             if (!meaningful(selectedCoverSha256)) {
@@ -181,13 +182,16 @@ public class CoverMissingService implements AutoCloseable {
                 .orElseThrow(() -> new ReviewResolutionService.ResolutionException(410, "cover.selection.expired"));
             return resolveItem(item, resolved.data(), selectedCoverSha256.trim(), false, duplicatePolicy);
         }
+        }
     }
 
     public ReviewItem confirmNoCover(String id, RecoveryService.DuplicatePolicy duplicatePolicy)
             throws ReviewResolutionService.ResolutionException, IOException {
+        try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
         synchronized (itemLock(id)) {
             ReviewItem item = requirePendingMissingCover(id);
             return resolveItem(item, null, null, true, duplicatePolicy);
+        }
         }
     }
 
@@ -582,7 +586,7 @@ public class CoverMissingService implements AutoCloseable {
         scanFinishedAt = 0;
 
         scanExecutor.submit(() -> {
-            try {
+            try (TelegramNotificationService.SuppressionScope ignored = TelegramNotificationService.suppressCurrentThread()) {
                 runLibraryScan();
             } catch (Exception e) {
                 log.error("扫描音乐库缺失封面异常终止", e);

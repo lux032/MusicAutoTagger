@@ -46,6 +46,8 @@ public class AlbumBatchProcessor {
     private ReviewQueueService reviewQueueService;
     /** 失败处置服务（可选；当置信度模型判定 Decision.REJECT 时路由至失败处置而非直接入库） */
     private FailedFileHandler failedFileHandler;
+    /** Telegram 单向推送通知服务（可选） */
+    private TelegramNotificationService telegramNotificationService;
     
     public AlbumBatchProcessor(MusicConfig config, FolderAlbumCache folderAlbumCache,
                                TagWriterService tagWriter, ProcessedFileLogger processedLogger,
@@ -83,6 +85,10 @@ public class AlbumBatchProcessor {
 
     public void setFailedFileHandler(FailedFileHandler failedFileHandler) {
         this.failedFileHandler = failedFileHandler;
+    }
+
+    public void setTelegramNotificationService(TelegramNotificationService telegramNotificationService) {
+        this.telegramNotificationService = telegramNotificationService;
     }
 
     /**
@@ -487,6 +493,10 @@ public class AlbumBatchProcessor {
 
         int successCount = 0;
         int failCount = 0;
+        int autoSuccessCount = 0;
+        int autoFailCount = 0;
+        MusicMetadata singleAutoMeta = null;
+        File singleAutoFile = null;
         List<File> failedFiles = new ArrayList<>();
         // 写入失败也要计入失败（processAndWriteFile 内部会吃掉异常），
         // 否则人工确认链路会把「写失败」当成成功。
@@ -541,9 +551,19 @@ public class AlbumBatchProcessor {
                 File targetOut = processAndWriteFileReturningTarget(audioFile, pending.getAudioFile(), metadata, coverArtData, false);
                 if (targetOut != null) {
                     successCount++;
+                    if (!pending.isTelegramSuppressed()) {
+                        autoSuccessCount++;
+                        if (autoSuccessCount == 1) {
+                            singleAutoMeta = metadata;
+                            singleAutoFile = pending.getAudioFile();
+                        }
+                    }
                     writtenTargetPaths.add(targetOut.getAbsolutePath());
                 } else {
                     failCount++;
+                    if (!pending.isTelegramSuppressed()) {
+                        autoFailCount++;
+                    }
                     failedFiles.add(pending.getAudioFile());
                     failedFileNames.add(pending.getAudioFile().getName());
                 }
@@ -551,6 +571,9 @@ public class AlbumBatchProcessor {
             } catch (Exception e) {
                 log.error("批量处理文件失败: {}", pending.getAudioFile().getName(), e);
                 failCount++;
+                if (!pending.isTelegramSuppressed()) {
+                    autoFailCount++;
+                }
                 failedFiles.add(pending.getAudioFile());
                 failedFileNames.add(pending.getAudioFile().getName());
                 // 对于失败的文件，也记录到数据库，避免数据缺失
@@ -589,6 +612,53 @@ public class AlbumBatchProcessor {
         
         // 清除待处理列表
         folderAlbumCache.clearPendingFiles(folderPath);
+
+        if (telegramNotificationService != null && !tagWriter.isOutputRootOverridden()
+                && (autoSuccessCount > 0 || autoFailCount > 0)) {
+            boolean notifySuccessActive = telegramNotificationService.isSuccessCategoryEnabled();
+            FolderCompletionState folderState = (notifySuccessActive || autoFailCount > 0)
+                ? inspectFolderCompletion(folderPath)
+                : new FolderCompletionState(false, pendingFiles.size());
+            TelegramNotificationService.ArchiveSource source = unresolvedAlbum
+                ? TelegramNotificationService.ArchiveSource.SYNTHESIZED
+                : TelegramNotificationService.ArchiveSource.MUSICBRAINZ;
+
+            if (notifySuccessActive
+                    && autoSuccessCount == 1
+                    && autoFailCount == 0
+                    && folderState.allDone()
+                    && folderState.totalAudioFiles() == 1
+                    && !telegramNotificationService.hasPendingAlbum(folderPath)) {
+                String trackTitle = singleAutoMeta != null && singleAutoMeta.getTitle() != null && !singleAutoMeta.getTitle().isBlank()
+                    ? singleAutoMeta.getTitle()
+                    : (singleAutoFile != null ? singleAutoFile.getName() : albumInfo.getAlbumTitle());
+                String trackArtist = singleAutoMeta != null && singleAutoMeta.getArtist() != null && !singleAutoMeta.getArtist().isBlank()
+                    ? singleAutoMeta.getArtist() : albumInfo.getAlbumArtist();
+                telegramNotificationService.notifyLooseTrackSuccess(
+                    trackTitle, trackArtist, albumInfo.getAlbumTitle(), source, false);
+            } else {
+                if (notifySuccessActive) {
+                    telegramNotificationService.recordAlbumTrackOutcome(
+                        folderPath,
+                        albumInfo.getAlbumTitle(),
+                        albumInfo.getAlbumArtist(),
+                        source,
+                        autoSuccessCount,
+                        autoFailCount,
+                        folderState.allDone(),
+                        false
+                    );
+                }
+                if (autoSuccessCount == 0 && autoFailCount > 0 && folderState.allDone()) {
+                    String folderName = folderPath != null ? new File(folderPath).getName() : "Unknown";
+                    telegramNotificationService.notifyProcessingException(
+                        folderName,
+                        folderPath,
+                        new java.io.IOException("Failed to archive " + autoFailCount + " track(s)")
+                    );
+                }
+            }
+        }
 
         return new BatchProcessResult(successCount, failedFileNames, writtenTargetPaths);
     }
@@ -1217,9 +1287,56 @@ public class AlbumBatchProcessor {
                 flushed = pendingCount;
             }
             applyLockedReleaseTags(lockedInfo, metadata);
-            processAndWriteFile(processingFile, originalFile, metadata, coverArtData, isQuickScanMode);
+            boolean written = processAndWriteFile(processingFile, originalFile, metadata, coverArtData, isQuickScanMode);
+            if (telegramNotificationService != null && !tagWriter.isOutputRootOverridden()
+                    && telegramNotificationService.isSuccessNotificationActive()) {
+                String albumTitle = lockedInfo != null && lockedInfo.getAlbumTitle() != null && !lockedInfo.getAlbumTitle().isBlank()
+                    ? lockedInfo.getAlbumTitle()
+                    : (metadata != null ? metadata.getAlbum() : null);
+                String albumArtist = lockedInfo != null && lockedInfo.getAlbumArtist() != null && !lockedInfo.getAlbumArtist().isBlank()
+                    ? lockedInfo.getAlbumArtist()
+                    : (metadata != null ? metadata.getAlbumArtist() : null);
+                boolean hasMbProvenance = lockedInfo != null
+                    && lockedInfo.getReleaseGroupId() != null && !lockedInfo.getReleaseGroupId().isBlank();
+                TelegramNotificationService.ArchiveSource lockedSource = hasMbProvenance
+                    ? TelegramNotificationService.ArchiveSource.MUSICBRAINZ : null;
+                FolderCompletionState state = inspectFolderCompletion(folderPath);
+                telegramNotificationService.recordAlbumTrackOutcome(
+                    folderPath,
+                    albumTitle,
+                    albumArtist,
+                    lockedSource,
+                    written ? 1 : 0,
+                    written ? 0 : 1,
+                    state.allDone()
+                );
+            }
             return flushed;
         }
+    }
+
+    private record FolderCompletionState(boolean allDone, int totalAudioFiles) { }
+
+    private FolderCompletionState inspectFolderCompletion(String folderPath) {
+        if (folderPath == null || config == null) {
+            return new FolderCompletionState(true, 0);
+        }
+        File folder = new File(folderPath);
+        if (!folder.isDirectory()) {
+            return new FolderCompletionState(true, 0);
+        }
+        FileSystemUtils fsUtils = new FileSystemUtils(config);
+        List<File> albumFiles = new ArrayList<>();
+        fsUtils.collectAudioFilesForMarking(folder, albumFiles);
+        if (albumFiles.isEmpty()) {
+            return new FolderCompletionState(true, 0);
+        }
+        for (File f : albumFiles) {
+            if (processedLogger == null || !processedLogger.isFileProcessed(f)) {
+                return new FolderCompletionState(false, albumFiles.size());
+            }
+        }
+        return new FolderCompletionState(true, albumFiles.size());
     }
 
     private boolean hasCollectedAllUnprocessedInFolder(String folderPath, List<FolderAlbumCache.PendingFile> pendingFiles) {

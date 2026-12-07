@@ -56,6 +56,11 @@ public class ReviewQueueService {
 
     /** id -> item，保持插入顺序；查询时按入队时间倒序，时间相同时后入队的优先。 */
     private final Map<String, ReviewItem> items = new LinkedHashMap<>();
+    private volatile TelegramNotificationService telegramNotificationService;
+
+    public void setTelegramNotificationService(TelegramNotificationService telegramNotificationService) {
+        this.telegramNotificationService = telegramNotificationService;
+    }
 
     public ReviewQueueService(MusicConfig config) {
         this.config = config;
@@ -789,6 +794,7 @@ public class ReviewQueueService {
         ReviewItem existing = findPendingByFolderInternal(folderPath);
         ReviewItem item = existing != null ? existing : new ReviewItem();
         boolean isNewItem = existing == null;
+        ReviewItem.Kind previousKind = existing != null ? existing.effectiveKind() : null;
 
         if (isNewItem) {
             item.setId(UUID.randomUUID().toString());
@@ -904,6 +910,10 @@ public class ReviewQueueService {
         }
 
         item.ensureThreadSafeCollections();
+        TelegramNotificationService notifier = this.telegramNotificationService;
+        if (notifier != null && (isNewItem || previousKind != item.effectiveKind())) {
+            notifier.notifyReviewQueued(deepCopy(item));
+        }
         return item;
     }
 
