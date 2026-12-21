@@ -3,45 +3,49 @@ name: Build and Publish Docker Image
 on:
   push:
     branches: [ "main" ]
+    paths-ignore:
+      - 'openspec/**'
+      - 'docs/**'
+      - '**.md'
     # Publish semver tags as releases.
     tags: [ 'v*.*.*' ]
   pull_request:
     branches: [ "main" ]
+    paths-ignore:
+      - 'openspec/**'
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Use docker.io for Docker Hub if empty
   REGISTRY: ghcr.io
-  # github.repository as <account>/<repo>
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
+  test-and-package:
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
-      # This is used to complete the identity challenge
-      # with sigstore/fulcio when running outside of PRs.
-      id-token: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
-      # Set up Java environment for Maven build
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
           cache: maven
 
-      # Run unit tests as CI gate (Dockerfile builds the production shaded JAR)
-      - name: Run unit tests
-        run: mvn -B clean test
+      # Run parallel unit tests and produce shaded JAR in a single Maven invocation
+      - name: Run unit tests and package JAR
+        run: mvn -B package
 
-      # Verify static resources are included
       - name: Verify web resources
         run: |
           echo "Checking for web panel resources..."
@@ -52,40 +56,182 @@ jobs:
             echo "⚠ No static resources directory found"
           fi
 
-      # Set up Docker Buildx
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
+      - name: Stage shaded JAR artifact
+        run: |
+          mkdir -p build-dist
+          jar_path=$(find target -maxdepth 1 -type f -name 'MusicDemo-*.jar' ! -name 'original-*' | head -n 1)
+          if [ -z "$jar_path" ]; then
+            echo "ERROR: Shaded JAR not found under target/" >&2
+            ls -la target/
+            exit 1
+          fi
+          cp "$jar_path" build-dist/app.jar
+          ls -lh build-dist/app.jar
 
-      # Login to GitHub Container Registry
+      - name: Upload shaded JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: build-dist/app.jar
+          retention-days: 1
+
+  build-image:
+    needs: test-and-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download shaded JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: app-jar
+          path: build-dist
+
+      - name: Compute lowercase image reference
+        id: repo
+        run: |
+          image=$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Log into registry ${{ env.REGISTRY }}
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v2
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract metadata (tags, labels) for Docker
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.repo.outputs.image }}
+
+      - name: Build and push Docker image (${{ matrix.arch }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-prebuilt
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            JAR_FILE=build-dist/app.jar
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.repo.outputs.image) || '' }}
+          cache-from: type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ matrix.arch }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}:buildcache-{1},mode=min', steps.repo.outputs.image, matrix.arch) || '' }}
+
+      - name: Export digest (${{ matrix.arch }})
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          digest="${DIGEST#sha256:}"
+          if [ -z "$digest" ]; then
+            echo "ERROR: Empty image digest from build-push-action" >&2
+            exit 1
+          fi
+          touch "/tmp/digests/${digest}"
+
+      - name: Upload digest (${{ matrix.arch }})
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifest:
+    needs: build-image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Compute lowercase image reference
+        id: repo
+        run: |
+          image=$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+
+      - name: Log into registry ${{ env.REGISTRY }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.image }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
             type=ref,event=tag
             type=sha,format=short
 
-      # Build and push Docker image
-      - name: Build and push Docker image
-        id: build-and-push
-        uses: docker/build-push-action@v4
-        with:
-          context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE_REF: ${{ steps.repo.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              args+=(-t "$tag")
+            fi
+          done <<< "$TAGS"
+          digest_count=0
+          for f in /tmp/digests/*; do
+            [ -f "$f" ] || continue
+            digest="$(basename "$f")"
+            args+=("${IMAGE_REF}@sha256:${digest}")
+            digest_count=$((digest_count + 1))
+          done
+          if [ "$digest_count" -ne 2 ]; then
+            echo "ERROR: Expected 2 architecture digests, found ${digest_count}" >&2
+            ls -la /tmp/digests
+            exit 1
+          fi
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect published multi-arch manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          first_tag=$(printf '%s\n' "$TAGS" | head -n 1)
+          docker buildx imagetools inspect "$first_tag"

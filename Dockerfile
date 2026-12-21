@@ -1,49 +1,44 @@
-# 使用多阶段构建（JAR 为跨平台字节码，固定在构建机原生架构编译，避免 QEMU arm64 重复慢编译）
+# syntax=docker/dockerfile:1
+
+# 阶段 1：源码编译阶段（JAR 为跨平台字节码，固定在构建机原生架构编译，供本地 `docker build .` 使用）
 FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-17 AS builder
 
-# 设置工作目录
 WORKDIR /app
 
-# 复制 pom.xml 和源代码
 COPY pom.xml .
 COPY src ./src
 
-# 构建项目
-RUN mvn clean package -DskipTests
+# 利用 BuildKit 挂载 Maven 本地仓库缓存，避免本地重复构建时反复下载依赖
+RUN --mount=type=cache,target=/root/.m2 mvn -B clean package -DskipTests
 
-# 运行阶段
-FROM eclipse-temurin:17-jre
+# 阶段 2：公共运行时基础层（CI 中由原生 amd64 / arm64 runner 并行构建，并持久缓存在 GHCR）
+FROM eclipse-temurin:17-jre AS runtime-base
 
-# 安装 chromaprint (fpcalc) 和 ffmpeg（保持独立层以复用既有镜像构建缓存）
-RUN apt-get update && apt-get install -y libchromaprint-tools ffmpeg && rm -rf /var/lib/apt/lists/*
-
-# 安装 gosu（用于安全降权启动，独立单包层避免失效上方重型 ffmpeg 缓存）
+# 安装 chromaprint (fpcalc)、ffmpeg 和 gosu（跳过无用的推荐 GUI/桌面依赖以提速并瘦身）
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gosu \
-    && rm -rf /var/lib/apt/lists/*
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       libchromaprint-tools ffmpeg gosu \
+    && rm -rf /var/lib/apt/lists/* \
+    && command -v fpcalc ffmpeg gosu >/dev/null
 
-# 创建应用目录
 WORKDIR /app
 
-# 从构建阶段复制 JAR 文件
-COPY --from=builder /app/target/MusicDemo-*.jar app.jar
-
-# 复制配置文件模板
+# 先放置极少变动的配置模板与启动脚本，避免每次改代码失效这些层
 COPY config.properties.example config.properties
-
-# 复制启动脚本（兼容部分运行时要求固定在根目录）
 COPY entrypoint.sh /entrypoint.sh
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /entrypoint.sh /app/entrypoint.sh \
+    && mkdir -p /music
 
-# 创建数据目录（用于挂载音乐文件）
-RUN mkdir -p /music
-
-# 设置环境变量
 ENV JAVA_OPTS="-Xmx512m -Xms256m"
-
-# 暴露 Web 监控面板端口
 EXPOSE 8080
-
-# 启动应用
 ENTRYPOINT ["/entrypoint.sh"]
+
+# 阶段 3a：CI 预编译入口（直接复用单测阶段打出的 JAR，跳过二次 Maven 编译与依赖下载）
+FROM runtime-base AS runtime-prebuilt
+ARG JAR_FILE=build-dist/app.jar
+COPY ${JAR_FILE} app.jar
+
+# 阶段 3b：默认最终阶段（保持本地 `docker build .` 一键源码构建向后兼容）
+FROM runtime-base AS runtime
+COPY --from=builder /app/target/MusicDemo-*.jar app.jar

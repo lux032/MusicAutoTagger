@@ -2086,7 +2086,7 @@ public class MusicBrainzClient {
     }
 
     private String getCoverArtUrl(String releaseGroupId) {
-        return coverArtArchiveClient.getCoverArtUrlByReleaseGroupId(releaseGroupId);
+        return getCoverArtUrlByReleaseGroupId(releaseGroupId);
     }
 
     /**

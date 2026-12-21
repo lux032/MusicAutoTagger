@@ -685,10 +685,18 @@ class ReidentifyReplacementTest {
             recovery.submit(RecoveryService.SourceType.FAILED, "Beyond the Night",
                 RecoveryService.RecoveryMode.ONLINE_SEARCH, false);
             long reviewDeadline = System.currentTimeMillis() + 5000;
-            while (queue.list(ReviewItem.Status.PENDING_REVIEW).isEmpty() && System.currentTimeMillis() < reviewDeadline) {
+            ReviewItem item = null;
+            while (System.currentTimeMillis() < reviewDeadline) {
+                List<ReviewItem> pending = queue.list(ReviewItem.Status.PENDING_REVIEW);
+                if (!pending.isEmpty()
+                        && pending.get(0).getOnlineCandidates() != null
+                        && !pending.get(0).getOnlineCandidates().isEmpty()) {
+                    item = pending.get(0);
+                    break;
+                }
                 Thread.sleep(25);
             }
-            ReviewItem item = queue.list(ReviewItem.Status.PENDING_REVIEW).get(0);
+            assertNotNull(item, "联网搜索应产出至少一条待确认候选");
             recovery.confirmOnlineCandidate(item.getId(), item.getOnlineCandidates().get(0).getId(),
                 "Beyond the Night", "TeddyLoid, 佐倉綾音 & 井上和", "2026-11-11", "Digital single",
                 null, null, RecoveryService.DuplicatePolicy.ASK, List.of("TeddyLoid", "佐倉綾音", "井上和"));

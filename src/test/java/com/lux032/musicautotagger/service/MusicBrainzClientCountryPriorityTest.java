@@ -32,6 +32,12 @@ class MusicBrainzClientCountryPriorityTest {
         }
 
         @Override
+        public String getCoverArtUrlByReleaseGroupId(String releaseGroupId) {
+            // Avoid live Cover Art Archive HTTP calls in offline unit tests
+            return null;
+        }
+
+        @Override
         String executeRequest(String url) {
             for (Map.Entry<String, String> entry : stubs.entrySet()) {
                 if (url.contains(entry.getKey())) {

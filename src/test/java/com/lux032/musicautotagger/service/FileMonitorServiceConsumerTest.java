@@ -184,8 +184,16 @@ class FileMonitorServiceConsumerTest {
 
     @Test void reviewPrefixDrainsQuicklyAndNormalCallsKeepInterval() throws Exception {
         CountDownLatch done = new CountDownLatch(2);
+        CountDownLatch allQueued = new CountDownLatch(1);
         List<Long> starts = new CopyOnWriteArrayList<>();
-        monitor.setAutoProcessingSkipPredicate(f -> f.getName().startsWith("a-review"));
+        monitor.setAutoProcessingSkipPredicate(f -> {
+            if (f.getName().startsWith("a-review")) {
+                try { allQueued.await(5, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return true;
+            }
+            return false;
+        });
         monitor.setFileReadyCallbackWithResult(f -> {
             assertFalse(f.getName().startsWith("a-review"));
             starts.add(System.nanoTime()); done.countDown(); return ProcessResult.SUCCESS;
@@ -195,6 +203,7 @@ class FileMonitorServiceConsumerTest {
         for (int i = 0; i < 5; i++) files.add(file("a-review" + i));
         files.add(file("b-normal")); files.add(file("c-normal"));
         long before = System.nanoTime(); monitor.requeueFiles(files);
+        allQueued.countDown();
         assertTrue(done.await(7, TimeUnit.SECONDS));
         assertEquals(2, starts.size());
         assertTrue(TimeUnit.NANOSECONDS.toMillis(starts.get(0) - before) < 4000);
