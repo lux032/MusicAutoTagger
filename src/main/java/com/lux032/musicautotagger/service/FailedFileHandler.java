@@ -1026,6 +1026,7 @@ public class FailedFileHandler {
     private void collectAudioFiles(File folder, List<File> result) {
         File[] files = folder.listFiles();
         if (files == null) return;
+        java.util.Arrays.sort(files, java.util.Comparator.comparing(File::getName));
 
         for (File file : files) {
             if (file.isDirectory()) {
