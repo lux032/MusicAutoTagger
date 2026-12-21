@@ -132,7 +132,7 @@ class MissingTracksArchiveChainTest {
             written = walk.map(p -> dir.resolve("out").relativize(p).toString()).sorted()
                 .collect(java.util.stream.Collectors.joining(", "));
         }
-        assertTrue(Files.exists(albumDir.resolve("01. 藍井エイル - アトック.wav")), written);
+        assertTrue(Files.exists(albumDir.resolve("1.01 藍井エイル - アトック.wav")), written);
         assertTrue(Files.exists(albumDir.resolve("藍井エイル - アトック (Live).wav")),
             "指纹未识别、版本里找不到的曲目作为附加曲目写出");
         assertTrue(Files.exists(albumDir.resolve("藍井エイル - Third.wav")));

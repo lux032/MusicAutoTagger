@@ -128,8 +128,13 @@ public class QuickScanService {
             log.info("文件夹时长序列: {}首", durationsToUse.size());
             
             // 4. 为每个候选专辑获取时长序列并匹配
+            File parentDir = audioFile.getParentFile();
+            File albumRootDir = parentDir != null ? getAlbumRootDirectory(parentDir) : null;
+            File nameDir = albumRootDir != null ? albumRootDir : parentDir;
+            String folderName = nameDir != null ? nameDir.getName() : "";
+
             QuickScanResult bestMatch = findBestMatchByDuration(
-                searchResults, durationsToUse, musicFilesInFolder, musicFilesCountReliable
+                searchResults, durationsToUse, musicFilesInFolder, musicFilesCountReliable, folderName
             );
             
             if (bestMatch != null && bestMatch.getSimilarity() >= QUICK_MATCH_THRESHOLD) {
@@ -384,92 +389,157 @@ public class QuickScanService {
     }
     
     /**
-     * 根据时长序列找到最佳匹配
-     * 优化: 一旦找到高置信度匹配(>90%)，立即返回，避免不必要的API调用
+     * 根据时长序列找到最佳匹配。
+     * 同时应用超集曲目数保护与被淘汰跨专辑强竞争对手 margin 校验，
+     * 避免异专辑合集在真版本因少量曲目未覆盖被淘汰后通过快速扫描无竞争误锁。
      */
     private QuickScanResult findBestMatchByDuration(
             List<MusicMetadata> candidates,
             List<Integer> folderDurations,
             int musicFilesInFolder,
-            boolean musicFilesCountReliable) {
-        
-        QuickScanResult bestResult = null;
-        double bestSimilarity = 0.0;
-        
-        for (int i = 0; i < candidates.size(); i++) {
-            MusicMetadata candidate = candidates.get(i);
+            boolean musicFilesCountReliable,
+            String folderName) {
+
+        List<DurationSequenceService.AlbumDurationInfo> coveringInfos = new ArrayList<>();
+        List<DurationSequenceService.AlbumDurationInfo> excludedRivalInfos = new ArrayList<>();
+        Map<DurationSequenceService.AlbumDurationInfo, MusicMetadata> metadataByCandidate =
+            new java.util.IdentityHashMap<>();
+        java.util.Set<String> seenReleaseGroups = new java.util.HashSet<>();
+
+        int localCount = folderDurations.size();
+        int maxAllowed = DurationSequenceService.maxAllowedCandidateTrackCount(localCount, musicFilesCountReliable);
+
+        for (MusicMetadata candidate : candidates) {
             try {
                 String releaseGroupId = candidate.getReleaseGroupId();
                 if (releaseGroupId == null || releaseGroupId.isEmpty()) {
                     log.debug("候选专辑 {} 没有 Release Group ID，跳过", candidate.getAlbum());
                     continue;
                 }
-                
+                if (!seenReleaseGroups.add(releaseGroupId)) {
+                    log.debug("候选专辑 {} (Release Group {}) 已评估，跳过重复搜索项",
+                        candidate.getAlbum(), releaseGroupId);
+                    continue;
+                }
+
                 // 获取专辑时长序列
                 MusicBrainzClient.AlbumDurationResult durationResult =
                     musicBrainzClient.getAlbumDurationSequence(releaseGroupId);
+                if (durationResult == null) {
+                    log.debug("候选专辑 {} 未返回时长结果，跳过", candidate.getAlbum());
+                    continue;
+                }
                 List<Integer> albumDurations = durationResult.getDurations();
 
                 // 快速扫描实际已经选中了一个具体 Release；把它带回上层，避免后续仅凭
                 // Release Group + 单曲时长再次选版/选曲。伴奏与原唱等长时，这一点尤其重要。
+                boolean releaseChanged = false;
                 if (durationResult.getReleaseId() != null && !durationResult.getReleaseId().isEmpty()) {
+                    releaseChanged = !durationResult.getReleaseId().equals(candidate.getReleaseId());
                     candidate.setReleaseId(durationResult.getReleaseId());
+                    if (durationResult.getReleaseDate() != null && !durationResult.getReleaseDate().isBlank()) {
+                        candidate.setReleaseDate(durationResult.getReleaseDate());
+                    } else if (releaseChanged) {
+                        candidate.setReleaseDate(null);
+                    }
                 }
-                if (candidate.getTrackCount() <= 0 && albumDurations != null) {
-                    candidate.setTrackCount(albumDurations.size());
+                int durationCount = albumDurations != null ? albumDurations.size() : 0;
+                int effectiveCandidateTrackCount = Math.max(durationResult.getTrackCount(), durationCount);
+                if (effectiveCandidateTrackCount <= 0 && !releaseChanged) {
+                    effectiveCandidateTrackCount = candidate.getTrackCount();
+                }
+                if (effectiveCandidateTrackCount > 0) {
+                    candidate.setTrackCount(effectiveCandidateTrackCount);
+                } else if (releaseChanged) {
+                    candidate.setTrackCount(0);
                 }
 
-                if (albumDurations.isEmpty()) {
+                if (albumDurations == null || albumDurations.isEmpty()) {
                     log.debug("候选专辑 {} 没有时长数据，跳过", candidate.getAlbum());
                     continue;
                 }
 
+                // 超集曲目数保护：即使曲目数输入不可靠，也不得将小/中型目录快速锁定到曲目数远超本地的大合集
+                if (DurationSequenceService.isExcessiveSuperset(
+                        localCount, effectiveCandidateTrackCount, musicFilesCountReliable)) {
+                    log.info("候选专辑 {} ({}首) 曲目数远超本地 {} 首（允许上限 {} 首），跳过快速锁定",
+                        candidate.getAlbum(), effectiveCandidateTrackCount, localCount, maxAllowed);
+                    continue;
+                }
+
+                String candidateTitle = (durationResult.getReleaseTitle() != null && !durationResult.getReleaseTitle().isBlank())
+                    ? durationResult.getReleaseTitle() : candidate.getAlbum();
+                String candidateArtist = (durationResult.getAlbumArtist() != null && !durationResult.getAlbumArtist().isBlank())
+                    ? durationResult.getAlbumArtist() : candidate.getAlbumArtist();
+                DurationSequenceService.AlbumDurationInfo durationInfo =
+                    new DurationSequenceService.AlbumDurationInfo(
+                        releaseGroupId,
+                        candidate.getReleaseId(),
+                        candidateTitle,
+                        candidateArtist,
+                        albumDurations,
+                        durationResult.getMediaFormat(),
+                        durationResult.getReleaseType() != null ? durationResult.getReleaseType() : candidate.getReleaseType(),
+                        durationResult.isCompilation() || candidate.isCompilation());
+                durationInfo.setReleaseTrackCount(effectiveCandidateTrackCount);
+                durationInfo.setReleaseCountry(durationResult.getReleaseCountry());
+                durationInfo.setReleaseDate(candidate.getReleaseDate());
+
                 // 一对一覆盖检查：DTW 容忍多出来的曲目（63 首对 5 首的单曲实测也有 96.7%），
-                // 本地有曲目不在这个版本里时不能靠快速扫描锁定。
-                // 这里只跳过候选，是否「缺曲」由后续的时长序列匹配（覆盖全部 AcoustID 候选）来判定。
+                // 本地有曲目不在这个版本里时不能靠快速扫描锁定；但未覆盖数处于合理范围时，
+                // 保留为被淘汰的跨专辑强竞争候选参与 margin 校验。
                 int unmatched = DurationSequenceService.countUnmatchedLocalTracks(
                     folderDurations, albumDurations, durationResult.getTrackCount());
                 if (unmatched > 0) {
                     log.info("候选专辑 {} ({}首) 无法覆盖本地 {} 首中的 {} 首，跳过快速锁定",
-                        candidate.getAlbum(), albumDurations.size(), folderDurations.size(), unmatched);
-                    continue;
-                }
-                
-                if (musicFilesCountReliable && candidate.getTrackCount() > 0 &&
-                    Math.abs(candidate.getTrackCount() - musicFilesInFolder) >
-                        Math.max(2, (int) Math.ceil(musicFilesInFolder * 0.20))) {
-                    log.debug("候选专辑 {} 的曲目数与可靠文件数差异过大，跳过", candidate.getAlbum());
+                        candidate.getAlbum(), effectiveCandidateTrackCount, localCount, unmatched);
+                    if (DurationSequenceService.isPlausibleMissingTracks(localCount, unmatched)) {
+                        excludedRivalInfos.add(durationInfo);
+                    }
                     continue;
                 }
 
-                // 计算相似度；文件数不可靠时只依赖完整时长序列，不做曲目数加权。
-                double similarity = durationSequenceService.calculateSimilarityDTW(
-                    folderDurations, albumDurations
-                );
-                
-                log.info("候选专辑: {} - {} (相似度: {}%)",
-                    candidate.getAlbumArtist(), candidate.getAlbum(),
-                    String.format("%.2f", similarity * 100));
-                
-                if (similarity > bestSimilarity) {
-                    bestSimilarity = similarity;
-                    bestResult = new QuickScanResult(candidate, similarity);
-                    
-                    // 优化：如果相似度已经超过阈值，立即返回，不再检查剩余候选
-                    if (similarity >= QUICK_MATCH_THRESHOLD) {
-                        log.info("找到高置信度匹配 ({}%)，停止检查剩余 {} 个候选专辑",
-                            String.format("%.2f", similarity * 100), candidates.size() - i - 1);
-                        return bestResult;
-                    }
+                if (musicFilesCountReliable && effectiveCandidateTrackCount > 0 &&
+                    Math.abs(effectiveCandidateTrackCount - musicFilesInFolder) >
+                        Math.max(2, (int) Math.ceil(musicFilesInFolder * 0.20))) {
+                    log.debug("候选专辑 {} 的曲目数({})与可靠文件数({})差异过大，跳过快速锁定",
+                        candidate.getAlbum(), effectiveCandidateTrackCount, musicFilesInFolder);
+                    excludedRivalInfos.add(durationInfo);
+                    continue;
                 }
-                
+
+                coveringInfos.add(durationInfo);
+                metadataByCandidate.put(durationInfo, candidate);
             } catch (Exception e) {
                 log.warn("检查候选专辑失败: {} - {}",
                     candidate.getAlbum(), e.getMessage());
             }
         }
-        
-        return bestResult;
+
+        if (coveringInfos.isEmpty()) {
+            return null;
+        }
+
+        DurationSequenceService.AlbumMatchResult matchResult =
+            durationSequenceService.selectBestMatchWithFolderName(
+                folderDurations, coveringInfos, excludedRivalInfos, folderName);
+        if (matchResult == null) {
+            log.info("快速扫描存在跨专辑竞争歧义或未达相似度门槛，交由第二级指纹扫描确认");
+            return null;
+        }
+
+        MusicMetadata winner = metadataByCandidate.get(matchResult.getAlbumInfo());
+        if (winner == null) {
+            return null;
+        }
+
+        double rawDurationSimilarity = matchResult.getDurationSimilarity();
+        log.info("候选专辑: {} - {} (原始时长相似度: {}%, 综合得分: {})",
+            winner.getAlbumArtist(), winner.getAlbum(),
+            String.format("%.2f", rawDurationSimilarity * 100),
+            String.format("%.2f", matchResult.getSimilarity()));
+
+        return new QuickScanResult(winner, rawDurationSimilarity);
     }
     
     // ==================== 数据类 ====================

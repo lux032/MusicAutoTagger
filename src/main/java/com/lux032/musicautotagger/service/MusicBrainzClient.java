@@ -2911,6 +2911,8 @@ public class MusicBrainzClient {
         private String albumArtistSort;
         private String releaseStatus;
         private String releaseCountry;
+        private String releaseDate;
+        private String mediaFormat;
         private String script;
         private String barcode;
         private String catalogNumber;
@@ -2941,6 +2943,14 @@ public class MusicBrainzClient {
             metadata.setAlbumArtistSort(albumArtistSort);
             metadata.setReleaseStatus(releaseStatus);
             metadata.setReleaseCountry(releaseCountry);
+            if (releaseDate != null && !releaseDate.isBlank()) {
+                metadata.setReleaseDate(releaseDate);
+                metadata.setClearReleaseDate(false);
+            }
+            if ((metadata.getMediaFormat() == null || metadata.getMediaFormat().isBlank())
+                    && mediaFormat != null && !mediaFormat.isBlank()) {
+                metadata.setMediaFormat(mediaFormat);
+            }
             metadata.setScript(script);
             metadata.setBarcode(barcode);
             metadata.setCatalogNumber(catalogNumber);
@@ -2973,6 +2983,8 @@ public class MusicBrainzClient {
         bundle.setAlbumArtistSort(joinArtistValues(credits, "sort-name"));
         bundle.setReleaseStatus(lowerOrNull(release.path("status").asText(null)));
         bundle.setReleaseCountry(blankToNull(release.path("country").asText(null)));
+        bundle.setReleaseDate(blankToNull(release.path("date").asText(null)));
+        bundle.setMediaFormat(extractMediaFormat(release));
         bundle.setScript(blankToNull(release.path("text-representation").path("script").asText(null)));
         bundle.setBarcode(blankToNull(release.path("barcode").asText(null)));
         JsonNode media = release.path("media");

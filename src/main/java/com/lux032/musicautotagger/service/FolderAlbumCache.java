@@ -239,6 +239,7 @@ public class FolderAlbumCache {
                 if (newSource.hasHigherPriorityThan(existingSource)) {
                     folderAlbumCache.put(folderPath, albumInfo);
                     folderSampleCollectors.remove(folderPath);
+                    folderDiagnoses.remove(folderPath);
                     log.info("更新文件夹专辑缓存（优先级更高）: {} - {} (来源: {} -> {})",
                         albumInfo.getAlbumArtist(), albumInfo.getAlbumTitle(),
                         existingSource, newSource);
@@ -254,6 +255,7 @@ public class FolderAlbumCache {
                     if (albumInfo.getUnifiedConfidence() > existing.getUnifiedConfidence()) {
                         folderAlbumCache.put(folderPath, albumInfo);
                         folderSampleCollectors.remove(folderPath);
+                        folderDiagnoses.remove(folderPath);
                         log.info("更新文件夹专辑缓存（统一置信度更高）: {} - {} (统一置信度: {}% -> {}%)",
                             albumInfo.getAlbumArtist(), albumInfo.getAlbumTitle(),
                             String.format("%.2f", existing.getUnifiedConfidence() * 100),
@@ -267,6 +269,7 @@ public class FolderAlbumCache {
                 // 没有现有缓存，直接设置
                 folderAlbumCache.put(folderPath, albumInfo);
                 folderSampleCollectors.remove(folderPath);
+                folderDiagnoses.remove(folderPath);
                 log.info("直接设置文件夹专辑缓存: {} - {} (来源: {})",
                     albumInfo.getAlbumArtist(), albumInfo.getAlbumTitle(), albumInfo.getSource());
             }
@@ -284,6 +287,7 @@ public class FolderAlbumCache {
         synchronized (folderAlbumCache) {
             folderAlbumCache.put(folderPath, albumInfo);
             folderSampleCollectors.remove(folderPath);
+            folderDiagnoses.remove(folderPath);
             log.info("强制设置文件夹专辑缓存: {} - {} (来源: {})",
                 albumInfo.getAlbumArtist(), albumInfo.getAlbumTitle(), albumInfo.getSource());
         }
@@ -380,6 +384,7 @@ public class FolderAlbumCache {
                     }
                     // 缓存确定的专辑信息
                     folderAlbumCache.put(folderPath, bestAlbum);
+                    folderDiagnoses.remove(folderPath);
                 }
                 // 标记收集器为完成
                 collector.markComplete();
@@ -852,28 +857,56 @@ public class FolderAlbumCache {
         return unmatchedLocalTracks(folderDurations, candidate.getDurations(), candidate.getReleaseTrackCount());
     }
 
-    /** 只保留能一对一覆盖全部本地曲目的候选版本 */
-    private List<DurationSequenceService.AlbumDurationInfo> filterCoveringCandidates(
-            List<Integer> folderDurations, List<DurationSequenceService.AlbumDurationInfo> candidates) {
+    private record CandidatePartition(
+            List<DurationSequenceService.AlbumDurationInfo> sizeEligible,
+            List<DurationSequenceService.AlbumDurationInfo> covering,
+            List<DurationSequenceService.AlbumDurationInfo> excludedPlausibleRivals) {
+    }
+
+    /**
+     * 对候选版本执行超集曲目数保护 + 一对一覆盖划分：
+     * 1) 曲目数远超本地目录的超集大合集直接排除，不参与自动锁定与最接近版本判定；
+     * 2) 本地存在未覆盖曲目的版本不得自动锁定，其中未覆盖数处于合理范围的保留为
+     *    {@code excludedPlausibleRivals}，用于跨专辑 margin 歧义保护。
+     */
+    private CandidatePartition partitionCandidates(
+            List<Integer> folderDurations,
+            List<DurationSequenceService.AlbumDurationInfo> candidates,
+            boolean musicFilesCountReliable) {
+        List<DurationSequenceService.AlbumDurationInfo> sizeEligible = new ArrayList<>();
         List<DurationSequenceService.AlbumDurationInfo> covering = new ArrayList<>();
+        List<DurationSequenceService.AlbumDurationInfo> excludedPlausibleRivals = new ArrayList<>();
+        int localCount = folderDurations.size();
+        int maxAllowed = DurationSequenceService.maxAllowedCandidateTrackCount(localCount, musicFilesCountReliable);
         for (DurationSequenceService.AlbumDurationInfo candidate : candidates) {
+            int candidateTrackCount = candidate.effectiveTrackCount();
+            if (DurationSequenceService.isExcessiveSuperset(localCount, candidateTrackCount, musicFilesCountReliable)) {
+                log.info("候选版本「{}」({}首) 曲目数远超本地 {} 首（允许上限 {} 首，曲目数{}），不参与自动锁定",
+                    candidate.getAlbumTitle(), candidateTrackCount, localCount, maxAllowed,
+                    musicFilesCountReliable ? "可靠" : "不可靠");
+                continue;
+            }
+            sizeEligible.add(candidate);
             int unmatched = unmatchedLocalTracks(folderDurations, candidate);
             if (unmatched == 0) {
                 covering.add(candidate);
             } else {
                 log.info("候选版本「{}」({}首) 无法覆盖本地 {} 首中的 {} 首，不参与自动锁定",
-                    candidate.getAlbumTitle(), candidate.effectiveTrackCount(),
-                    folderDurations.size(), unmatched);
+                    candidate.getAlbumTitle(), candidateTrackCount, localCount, unmatched);
+                if (DurationSequenceService.isPlausibleMissingTracks(localCount, unmatched)) {
+                    excludedPlausibleRivals.add(candidate);
+                }
             }
         }
-        return covering;
+        return new CandidatePartition(sizeEligible, covering, excludedPlausibleRivals);
     }
 
     private void markTracksMissingFromMatch(String folderPath, List<Integer> folderDurations,
                                             DurationSequenceService.AlbumDurationInfo closest) {
         MissingTracksInfo info = new MissingTracksInfo(
             closest.getReleaseGroupId(), closest.getReleaseId(), closest.getAlbumTitle(), closest.getAlbumArtist(),
-            closest.getReleaseType(), closest.isCompilation(), "",
+            closest.getReleaseType(), closest.isCompilation(),
+            closest.getReleaseDate() != null ? closest.getReleaseDate() : "",
             closest.effectiveTrackCount(), folderDurations.size(),
             unmatchedLocalTracks(folderDurations, closest),
             MissingTracksInfo.DETECTED_AT_LOCK);
@@ -889,8 +922,8 @@ public class FolderAlbumCache {
      *   <li>拿不到时长数据：无法判断，按原结果锁定。</li>
      * </ul>
      */
-    private CachedAlbumInfo verifyCoverageBeforeLock(String folderPath, CachedAlbumInfo album,
-                                                     boolean musicFilesCountReliable) {
+    CachedAlbumInfo verifyCoverageBeforeLock(String folderPath, CachedAlbumInfo album,
+                                             boolean musicFilesCountReliable) {
         if (album == null || album.getSource() == null || album.getSource().isManual()
             || album.getSource() == CacheSource.DURATION_SEQUENCE) {
             // 时长序列路径在选择前已经过滤过覆盖
@@ -902,6 +935,8 @@ public class FolderAlbumCache {
             || folderDurations.isEmpty() || musicBrainzClient == null) {
             return album;
         }
+        int localCount = folderDurations.size();
+        int maxAllowed = DurationSequenceService.maxAllowedCandidateTrackCount(localCount, musicFilesCountReliable);
         List<MusicBrainzClient.AlbumDurationResult> releases;
         try {
             releases = musicBrainzClient.getAllReleaseDurationSequences(releaseGroupId);
@@ -910,41 +945,97 @@ public class FolderAlbumCache {
             return album;
         }
         if (releases == null || releases.isEmpty()) {
+            if (DurationSequenceService.isExcessiveSuperset(localCount, album.getTrackCount(), musicFilesCountReliable)) {
+                log.warn("投票结果「{}」({}首) 曲目数远超本地 {} 首（允许上限 {} 首），不自动锁定",
+                    album.getAlbumTitle(), album.getTrackCount(), localCount, maxAllowed);
+                return null;
+            }
             return album;
         }
 
         MusicBrainzClient.AlbumDurationResult bestCovering = null;
+        MusicBrainzClient.AlbumDurationResult validatedExistingRelease = null;
         MusicBrainzClient.AlbumDurationResult closest = null;
         int closestUnmatched = Integer.MAX_VALUE;
+        boolean sawSizeEligibleWithoutDurations = false;
+        boolean existingReleaseDisqualified = false;
+        String existingReleaseId = album.getReleaseId();
+
         for (MusicBrainzClient.AlbumDurationResult release : releases) {
-            if (release.getDurations() == null || release.getDurations().isEmpty()) continue;
+            int durationCount = release.getDurations() != null ? release.getDurations().size() : 0;
+            int effectiveTrackCount = Math.max(release.getTrackCount(), durationCount);
+            boolean isExisting = existingReleaseId != null && !existingReleaseId.isEmpty()
+                && existingReleaseId.equals(release.getReleaseId());
+
+            if (DurationSequenceService.isExcessiveSuperset(localCount, effectiveTrackCount, musicFilesCountReliable)) {
+                if (isExisting) {
+                    existingReleaseDisqualified = true;
+                }
+                log.info("投票覆盖检查：候选版本「{}」({}首) 曲目数远超本地 {} 首（允许上限 {} 首），不参与自动锁定",
+                    release.getReleaseTitle(), effectiveTrackCount, localCount, maxAllowed);
+                continue;
+            }
+            if (durationCount == 0) {
+                sawSizeEligibleWithoutDurations = true;
+                continue;
+            }
             int unmatched = unmatchedLocalTracks(folderDurations, release.getDurations(), release.getTrackCount());
             if (unmatched == 0) {
-                if (bestCovering == null || Math.abs(release.getTrackCount() - folderDurations.size())
-                        < Math.abs(bestCovering.getTrackCount() - folderDurations.size())) {
+                if (isExisting) {
+                    validatedExistingRelease = release;
+                }
+                int bestTrackCount = bestCovering == null ? 0
+                    : Math.max(bestCovering.getTrackCount(), bestCovering.getDurations().size());
+                if (bestCovering == null
+                        || Math.abs(effectiveTrackCount - localCount) < Math.abs(bestTrackCount - localCount)) {
                     bestCovering = release;
                 }
-            } else if (unmatched < closestUnmatched) {
-                closest = release;
-                closestUnmatched = unmatched;
+            } else {
+                if (isExisting) {
+                    existingReleaseDisqualified = true;
+                }
+                if (unmatched < closestUnmatched) {
+                    closest = release;
+                    closestUnmatched = unmatched;
+                }
             }
         }
 
         if (bestCovering != null) {
-            if (album.getReleaseId() == null || album.getReleaseId().isEmpty()) {
-                log.info("覆盖检查通过，固定到版本: {} (Release ID: {})",
-                    bestCovering.getReleaseTitle(), bestCovering.getReleaseId());
-                return new CachedAlbumInfo(
-                    album.getReleaseGroupId(), bestCovering.getReleaseId(), album.getAlbumTitle(),
-                    album.getAlbumArtist(), Math.max(bestCovering.getTrackCount(), bestCovering.getDurations().size()),
-                    album.getReleaseDate(),
-                    album.getReleaseType(), album.isCompilation(), album.getConfidence(), album.getSource());
+            MusicBrainzClient.AlbumDurationResult chosen =
+                validatedExistingRelease != null ? validatedExistingRelease : bestCovering;
+            boolean switchedRelease = existingReleaseId != null && !existingReleaseId.isEmpty()
+                && !existingReleaseId.equals(chosen.getReleaseId());
+            if (existingReleaseId == null || existingReleaseId.isEmpty() || switchedRelease) {
+                log.info("覆盖检查通过，{}到版本: {} (Release ID: {})",
+                    switchedRelease ? "改固定" : "固定",
+                    chosen.getReleaseTitle(), chosen.getReleaseId());
             }
-            return album;
+            String pinnedReleaseDate = (chosen.getReleaseDate() != null && !chosen.getReleaseDate().isBlank())
+                ? chosen.getReleaseDate()
+                : (switchedRelease ? "" : album.getReleaseDate());
+            int chosenTrackCount = Math.max(chosen.getTrackCount(),
+                chosen.getDurations() != null ? chosen.getDurations().size() : 0);
+            CachedAlbumInfo validated = new CachedAlbumInfo(
+                album.getReleaseGroupId(), chosen.getReleaseId(), album.getAlbumTitle(),
+                album.getAlbumArtist(), chosenTrackCount,
+                pinnedReleaseDate,
+                album.getReleaseType(), album.isCompilation(), album.getConfidence(), album.getSource());
+            if (album.getAlbumArtists() != null) {
+                validated.setAlbumArtists(album.getAlbumArtists());
+            }
+            return validated;
         }
-        if (bestCovering == null && closest == null) {
-            // 所有版本都没有时长数据，无法判断
-            return album;
+        if (closest == null) {
+            if (sawSizeEligibleWithoutDurations && !existingReleaseDisqualified
+                && !DurationSequenceService.isExcessiveSuperset(localCount, album.getTrackCount(), musicFilesCountReliable)) {
+                // 存在未超超集上限但缺少时长数据的版本，无法判定覆盖，按原结果锁定
+                return album;
+            }
+            // 所有已知版本均超出超集上限，或原指定版本已因超集/覆盖不通过被淘汰，绝不自动锁定
+            log.warn("投票结果「{}」的已知版本均超出本地 {} 首的曲目数上限（{} 首）或原定版本未通过校验，不自动锁定",
+                album.getAlbumTitle(), localCount, maxAllowed);
+            return null;
         }
         if (!DurationSequenceService.isPlausibleMissingTracks(folderDurations.size(), closestUnmatched)) {
             // 对不上的太多：投票选出的专辑根本不是这个文件夹，不锁定，按专辑未确定处理
@@ -1156,24 +1247,46 @@ public class FolderAlbumCache {
 
             log.info("成功获取 {} 个候选专辑的时长序列", candidates.size());
 
-            // 3.5 一对一覆盖检查：本地有曲目不在某版本里，该版本就不能被自动锁定
-            List<DurationSequenceService.AlbumDurationInfo> covering = filterCoveringCandidates(folderDurations, candidates);
+            // 3.5 超集曲目数保护 + 一对一覆盖检查：超集大合集和存在未覆盖曲目的版本均不得自动锁定
+            CandidatePartition partition = partitionCandidates(folderDurations, candidates, musicFilesCountReliable);
+            List<DurationSequenceService.AlbumDurationInfo> covering = partition.covering();
             if (covering.isEmpty()) {
-                DurationSequenceService.AlbumMatchResult rejected =
-                    durationSequenceService.selectBestMatchWithFolderName(folderDurations, candidates, folderName);
-                if (rejected != null && musicFilesCountReliable
-                    && DurationSequenceService.isPlausibleMissingTracks(folderDurations.size(),
-                        unmatchedLocalTracks(folderDurations, rejected.getAlbumInfo()))) {
-                    markTracksMissingFromMatch(folderPath, folderDurations, rejected.getAlbumInfo());
-                    return null;
+                if (musicFilesCountReliable) {
+                    if (!partition.sizeEligible().isEmpty()) {
+                        DurationSequenceService.AlbumMatchResult rejected =
+                            durationSequenceService.selectBestMatchWithFolderName(
+                                folderDurations, partition.sizeEligible(), folderName);
+                        if (rejected != null) {
+                            int unmatched = unmatchedLocalTracks(folderDurations, rejected.getAlbumInfo());
+                            if (DurationSequenceService.isPlausibleMissingTracks(folderDurations.size(), unmatched)) {
+                                markTracksMissingFromMatch(folderPath, folderDurations, rejected.getAlbumInfo());
+                                return null;
+                            }
+                        }
+                    }
+                } else if (!partition.excludedPlausibleRivals().isEmpty()) {
+                    // 曲目数不可靠：仅记录诊断而不自动锁定或判缺曲，诊断选型独立于跨专辑自动锁定 margin
+                    DurationSequenceService.AlbumMatchResult closestForDiagnosis =
+                        durationSequenceService.findClosestCandidateForDiagnosis(
+                            folderDurations, partition.excludedPlausibleRivals(), folderName);
+                    if (closestForDiagnosis != null) {
+                        int unmatched = unmatchedLocalTracks(folderDurations, closestForDiagnosis.getAlbumInfo());
+                        log.info("最接近版本「{}」存在 {}/{} 首未覆盖，但目录曲目数不可靠，不自动锁定也不判缺曲",
+                            closestForDiagnosis.getAlbumInfo().getAlbumTitle(), unmatched, folderDurations.size());
+                        recordDiagnosis(folderPath, ReviewDiagnosis.of(ReviewDiagnosis.TRACK_COUNT_UNRELIABLE)
+                            .with("albumTitle", closestForDiagnosis.getAlbumInfo().getAlbumTitle())
+                            .with("unmatched", unmatched)
+                            .with("total", folderDurations.size()));
+                    }
                 }
-                log.warn("所有候选版本都无法覆盖本地曲目，回退到投票方法");
+                log.warn("所有合理规模的候选版本都无法覆盖本地曲目，回退到投票方法");
                 return analyzeSamplesWithVoting(folderPath, samples, musicFilesCount, musicFilesCountReliable);
             }
 
-            // 4. 使用时长序列服务选择最佳匹配（同时考虑文件夹名称相似度）
+            // 4. 使用时长序列服务选择最佳匹配（同时纳入被覆盖过滤淘汰的异专辑强竞争候选做 margin 校验）
             DurationSequenceService.AlbumMatchResult matchResult =
-                durationSequenceService.selectBestMatchWithFolderName(folderDurations, covering, folderName);
+                durationSequenceService.selectBestMatchWithFolderName(
+                    folderDurations, covering, partition.excludedPlausibleRivals(), folderName);
 
             if (matchResult != null) {
                 DurationSequenceService.AlbumDurationInfo bestAlbum = matchResult.getAlbumInfo();
@@ -1189,7 +1302,7 @@ public class FolderAlbumCache {
                     bestAlbum.getAlbumTitle(),
                     bestAlbum.getAlbumArtist(),
                     bestAlbum.getDurations().size(),
-                    "", // releaseDate 从样本中获取
+                    bestAlbum.getReleaseDate() != null ? bestAlbum.getReleaseDate() : "",
                     bestAlbum.getReleaseType(),
                     bestAlbum.isCompilation(),
                     similarity,
@@ -1354,18 +1467,20 @@ public class FolderAlbumCache {
             
             log.info("成功获取 {} 个候选专辑的时长序列", candidates.size());
 
-            // 3.5 一对一覆盖检查（见 analyzeSamplesWithDurationSequence）。
+            // 3.5 超集曲目数保护 + 一对一覆盖检查（见 analyzeSamplesWithDurationSequence）。
             // 快速通道只看到第一首的候选，证据太少，不能下「缺曲」结论（第一首可能只查到一张单曲）：
-            // 这里只排除无法覆盖的候选，缺曲与否交给多样本流程判定。
-            List<DurationSequenceService.AlbumDurationInfo> covering = filterCoveringCandidates(folderDurations, candidates);
+            // 这里只排除超集与无法覆盖的候选，缺曲与否交给多样本流程判定。
+            CandidatePartition partition = partitionCandidates(folderDurations, candidates, safeForFastLock);
+            List<DurationSequenceService.AlbumDurationInfo> covering = partition.covering();
             if (covering.isEmpty()) {
-                log.info("候选版本都无法覆盖本地曲目，暂不锁定，等待多样本分析");
+                log.info("合理规模的候选版本都无法覆盖本地曲目，暂不锁定，等待多样本分析");
                 return null;
             }
             
-            // 4. 使用时长序列服务选择最佳匹配
+            // 4. 使用时长序列服务选择最佳匹配（纳入被覆盖过滤淘汰的异专辑强竞争候选做 margin 校验）
             DurationSequenceService.AlbumMatchResult matchResult =
-                durationSequenceService.selectBestMatchWithFolderName(folderDurations, covering, folderName);
+                durationSequenceService.selectBestMatchWithFolderName(
+                    folderDurations, covering, partition.excludedPlausibleRivals(), folderName);
             
             if (matchResult != null) {
                 DurationSequenceService.AlbumDurationInfo bestAlbum = matchResult.getAlbumInfo();
@@ -1424,7 +1539,7 @@ public class FolderAlbumCache {
                     bestAlbum.getAlbumTitle(),
                     bestAlbum.getAlbumArtist(),
                     bestAlbum.getDurations().size(),
-                    "",
+                    bestAlbum.getReleaseDate() != null ? bestAlbum.getReleaseDate() : "",
                     bestAlbum.getReleaseType(),
                     bestAlbum.isCompilation(),
                     similarity,
@@ -1524,8 +1639,10 @@ public class FolderAlbumCache {
 
         if (validSamples.isEmpty()) {
             log.warn("没有任何包含有效专辑信息的样本（共 {} 个样本），保持「专辑未确定」", samples.size());
-            recordDiagnosis(folderPath, ReviewDiagnosis.of(ReviewDiagnosis.NO_ALBUM_INFO)
-                .with("samples", samples.size()));
+            if (getFolderDiagnosis(folderPath) == null) {
+                recordDiagnosis(folderPath, ReviewDiagnosis.of(ReviewDiagnosis.NO_ALBUM_INFO)
+                    .with("samples", samples.size()));
+            }
             return null;
         }
 

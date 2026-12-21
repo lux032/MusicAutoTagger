@@ -95,6 +95,7 @@ public class LockedReleaseTrackResolver {
             base.setTrackTotal(null);
             base.setDiscTotal(null);
             base.setReleaseTrackId(null);
+            base.setMediaFormat(null);
             base.setReleaseId(releaseId);
             return new Resolution(base, match.getType());
         }

@@ -52,6 +52,38 @@ public class DurationSequenceService {
     
     /** 一对一覆盖检查的时长容差（秒），与 DTW 容差一致 */
     public static final int COVERAGE_TOLERANCE_SECONDS = DURATION_TOLERANCE;
+    /** 曲目数可靠时允许候选版本超出本地曲目数的比例（与 FolderAlbumCache.TRACK_COUNT_TOLERANCE 对齐） */
+    private static final double RELIABLE_SUPERSET_EXTRA_RATIO = 0.30;
+    private static final int RELIABLE_SUPERSET_MIN_EXTRA = 2;
+    /** 曲目数不可靠时允许候选版本超出本地曲目数的超集硬上限比例 */
+    private static final double UNRELIABLE_SUPERSET_EXTRA_RATIO = 0.50;
+    private static final int UNRELIABLE_SUPERSET_MIN_EXTRA = 5;
+
+    /**
+     * 计算自动锁定允许的候选版本最大有效曲目数。
+     * 防止小型/中型专辑（例如 40 首精选集）被多碟大合集（例如 135 首）靠曲目池巧合覆盖而误锁。
+     */
+    public static int maxAllowedCandidateTrackCount(int localTrackCount, boolean musicFilesCountReliable) {
+        if (localTrackCount <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        int minExtra = musicFilesCountReliable ? RELIABLE_SUPERSET_MIN_EXTRA : UNRELIABLE_SUPERSET_MIN_EXTRA;
+        double ratio = musicFilesCountReliable ? RELIABLE_SUPERSET_EXTRA_RATIO : UNRELIABLE_SUPERSET_EXTRA_RATIO;
+        int maxExtra = Math.max(minExtra, (int) Math.ceil(localTrackCount * ratio));
+        return localTrackCount > Integer.MAX_VALUE - maxExtra ? Integer.MAX_VALUE : localTrackCount + maxExtra;
+    }
+
+    /**
+     * 判断候选版本是否属于曲目数远超本地目录的「超集大合集」。
+     * 任一侧曲目数未知（≤ 0）时返回 false，避免信息不足造成误拦。
+     */
+    public static boolean isExcessiveSuperset(int localTrackCount, int candidateTrackCount,
+                                              boolean musicFilesCountReliable) {
+        if (localTrackCount <= 0 || candidateTrackCount <= 0) {
+            return false;
+        }
+        return candidateTrackCount > maxAllowedCandidateTrackCount(localTrackCount, musicFilesCountReliable);
+    }
 
     /**
      * 一对一覆盖检查：本地有多少首在候选版本里找不到时长对应的曲目。
@@ -402,20 +434,26 @@ public class DurationSequenceService {
         if (best == null) {
             return Double.NEGATIVE_INFINITY;
         }
-        String bestGroupId = best.getReleaseGroupId();
         double rival = Double.NEGATIVE_INFINITY;
         for (ScoredCandidate scored : scores) {
             if (scored.candidate == best) {
                 continue;
             }
             // releaseGroupId 为空时无法证明同属一张专辑，保守地当作竞争对手。
-            boolean sameAlbum = bestGroupId != null
-                && bestGroupId.equals(scored.candidate.getReleaseGroupId());
-            if (!sameAlbum) {
+            if (!isSameReleaseGroup(best, scored.candidate)) {
                 rival = Math.max(rival, scored.score);
             }
         }
         return rival;
+    }
+
+    private static boolean isSameReleaseGroup(AlbumDurationInfo first, AlbumDurationInfo second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        String firstGroupId = first.getReleaseGroupId();
+        return firstGroupId != null && !firstGroupId.isEmpty()
+            && firstGroupId.equals(second.getReleaseGroupId());
     }
 
     /** 候选与其得分的配对。故意不用 Map：AlbumDurationInfo 是 @Data，值相等会误合并候选。 */
@@ -544,6 +582,19 @@ public class DurationSequenceService {
     public AlbumMatchResult selectBestMatchWithFolderName(List<Integer> folderDurations,
                                                           List<AlbumDurationInfo> candidates,
                                                           String folderName) {
+        return selectBestMatchWithFolderName(folderDurations, candidates, Collections.emptyList(), folderName);
+    }
+
+    /**
+     * 从覆盖候选列表中选择最佳匹配，同时允许把被覆盖过滤淘汰的「异专辑强竞争候选」纳入跨专辑 margin 校验。
+     *
+     * <p>{@code excludedRivals} 仅作为异专辑歧义竞争对手参与 margin 判定，绝不会成为胜出候选，
+     * 也不会在同 Release Group 内阻断完整版本（如豪华版）自动锁定。</p>
+     */
+    public AlbumMatchResult selectBestMatchWithFolderName(List<Integer> folderDurations,
+                                                          List<AlbumDurationInfo> candidates,
+                                                          List<AlbumDurationInfo> excludedRivals,
+                                                          String folderName) {
         if (folderDurations == null || folderDurations.isEmpty() ||
             candidates == null || candidates.isEmpty()) {
             return null;
@@ -570,83 +621,64 @@ public class DurationSequenceService {
         }
 
         for (AlbumDurationInfo candidate : candidates) {
-            if (MusicBrainzReleasePriority.mediaFormatScore(candidate.getMediaFormat()) < 0) {
-                log.debug("跳过纯视频格式候选: {} ({})", candidate.getAlbumTitle(), candidate.getMediaFormat());
+            ScoredCandidate scored = scoreCandidateWithFolderName(
+                folderDurations, candidate, normalizedFolderName, preferredFormat, true);
+            if (scored == null) {
                 continue;
             }
-            // 1. 计算时长序列相似度（使用DTW算法）
-            double durationSimilarity = calculateSimilarityDTW(folderDurations, candidate.getDurations());
-
-            // 2. 计算文件夹名称与专辑名称的相似度
-            String normalizedAlbumTitle = normalizeName(candidate.getAlbumTitle());
-            double nameSimilarity = calculateNameSimilarity(normalizedFolderName, normalizedAlbumTitle);
-
-            // 3. 计算综合得分
-            // 权重：时长相似度 70%，名称相似度 30%
-            double combinedScore = durationSimilarity * 0.7 + nameSimilarity * 0.3;
-
-            // 名称高度匹配时的额外加分
-            if (nameSimilarity >= 0.8) {
-                combinedScore += 0.1; // 额外加10%
-                log.info("  ★ 文件夹名称高度匹配，额外加分 (+0.1)");
+            if (scored.durationSimilarity > highestOverallDuration) {
+                highestOverallDuration = scored.durationSimilarity;
             }
-            
-            // 4. 关键改进：媒体格式匹配加分
-            // 如果文件夹名称指定了媒体格式，且候选专辑的格式匹配，给予额外加分
-            if (preferredFormat != MediaFormat.UNKNOWN && candidate.getMediaFormat() != null) {
-                MediaFormat candidateFormat = parseMediaFormat(candidate.getMediaFormat());
-                if (candidateFormat == preferredFormat) {
-                    combinedScore += 0.15; // 格式完全匹配，额外加15%
-                    log.info("  ★ 媒体格式完全匹配 ({})，额外加分 (+0.15)", preferredFormat);
-                } else if (candidateFormat != MediaFormat.UNKNOWN) {
-                    // 格式不匹配，轻微扣分
-                    combinedScore -= 0.05;
-                    log.info("  ⚠ 媒体格式不匹配 (期望: {}, 实际: {})，扣分 (-0.05)",
-                        preferredFormat, candidateFormat);
-                }
-            }
-
-            log.info("候选专辑: {} - {} ({}首曲目, 格式: {})",
-                candidate.getAlbumTitle(),
-                candidate.getAlbumArtist(),
-                candidate.getDurations().size(),
-                candidate.getMediaFormat() != null ? candidate.getMediaFormat() : "未知");
-            log.info("  时长序列: {}", formatDurationSequence(candidate.getDurations()));
-            log.info("  时长相似度: {}, 名称相似度: {}, 综合得分: {}",
-                String.format("%.2f", durationSimilarity),
-                String.format("%.2f", nameSimilarity),
-                String.format("%.2f", combinedScore));
-
-            if (durationSimilarity > highestOverallDuration) {
-                highestOverallDuration = durationSimilarity;
-            }
-            if (combinedScore > highestOverallCombined) {
-                highestOverallCombined = combinedScore;
+            if (scored.score > highestOverallCombined) {
+                highestOverallCombined = scored.score;
             }
 
             // 先过滤满足原始 DTW 硬门槛的候选，再按综合分排序与计算异专辑 margin，
             // 避免「低 DTW + 高名称/格式加分」的不合格候选遮蔽真正高 DTW 的正确候选。
-            if (durationSimilarity < MIN_DURATION_SIMILARITY) {
+            if (scored.durationSimilarity < MIN_DURATION_SIMILARITY) {
                 log.debug("候选专辑 {} 原始时长相似度 {} 低于硬门槛 {}，不参与最佳候选竞选",
                     candidate.getAlbumTitle(),
-                    String.format("%.2f", durationSimilarity),
+                    String.format("%.2f", scored.durationSimilarity),
                     String.format("%.2f", MIN_DURATION_SIMILARITY));
                 continue;
             }
 
-            eligibleScores.add(new ScoredCandidate(candidate, combinedScore, durationSimilarity));
+            eligibleScores.add(scored);
 
-            if (combinedScore > bestCombinedScore) {
-                bestCombinedScore = combinedScore;
+            if (scored.score > bestCombinedScore) {
+                bestCombinedScore = scored.score;
                 bestCandidate = candidate;
                 // 同时保留原始 DTW 分，供本层和上层做音频硬门槛判断
-                bestMatch = new AlbumMatchResult(candidate, combinedScore, durationSimilarity);
+                bestMatch = new AlbumMatchResult(candidate, scored.score, scored.durationSimilarity);
+            }
+        }
+
+        List<ScoredCandidate> excludedRivalScores = new ArrayList<>();
+        if (bestCandidate != null && excludedRivals != null && !excludedRivals.isEmpty()) {
+            for (AlbumDurationInfo rival : excludedRivals) {
+                // 同 Release Group 内的被淘汰版本永不影响跨专辑 margin，跳过 DTW 与名称计算
+                if (rival == null || rival == bestCandidate || isSameReleaseGroup(bestCandidate, rival)) {
+                    continue;
+                }
+                ScoredCandidate scoredRival = scoreCandidateWithFolderName(
+                    folderDurations, rival, normalizedFolderName, preferredFormat, false);
+                if (scoredRival != null && scoredRival.durationSimilarity >= MIN_DURATION_SIMILARITY) {
+                    excludedRivalScores.add(scoredRival);
+                }
             }
         }
 
         // margin 只在**不同 Release Group** 的达标候选之间计算：同一张专辑的多个发行版本得分必然接近，
         // 不应被当成「到底是哪张专辑」的歧义。
         double rivalScore = bestRivalScore(eligibleScores, bestCandidate);
+        if (!excludedRivalScores.isEmpty()) {
+            double excludedBestRival = bestRivalScore(excludedRivalScores, bestCandidate);
+            if (excludedBestRival > rivalScore) {
+                log.info("被覆盖过滤淘汰的异专辑强竞争候选得分 {} 参与跨专辑 margin 校验",
+                    String.format("%.2f", excludedBestRival));
+                rivalScore = excludedBestRival;
+            }
+        }
         double margin = Double.isInfinite(rivalScore) ? Double.POSITIVE_INFINITY
             : bestCombinedScore - rivalScore;
         // 名称/格式只负责排序；是否可自动决定只看原始 DTW 与异专辑 margin。
@@ -671,6 +703,98 @@ public class DurationSequenceService {
                 String.format("%.2f", MIN_DURATION_SIMILARITY), String.format("%.2f", MIN_BEST_MATCH_MARGIN));
             return null;
         }
+    }
+
+    /**
+     * 仅用于诊断（不用于自动锁定或缺曲定性）：从候选中挑出满足原始 DTW 硬门槛的综合最高分候选，
+     * 不因跨专辑自动锁定 margin 不足而返回 null。
+     */
+    public AlbumMatchResult findClosestCandidateForDiagnosis(List<Integer> folderDurations,
+                                                             List<AlbumDurationInfo> candidates,
+                                                             String folderName) {
+        if (folderDurations == null || folderDurations.isEmpty()
+            || candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        String normalizedFolderName = normalizeName(folderName);
+        MediaFormat preferredFormat = extractMediaFormat(folderName);
+        AlbumMatchResult bestMatch = null;
+        double bestCombinedScore = Double.NEGATIVE_INFINITY;
+        for (AlbumDurationInfo candidate : candidates) {
+            ScoredCandidate scored = scoreCandidateWithFolderName(
+                folderDurations, candidate, normalizedFolderName, preferredFormat, false);
+            if (scored == null || scored.durationSimilarity < MIN_DURATION_SIMILARITY) {
+                continue;
+            }
+            if (scored.score > bestCombinedScore) {
+                bestCombinedScore = scored.score;
+                bestMatch = new AlbumMatchResult(candidate, scored.score, scored.durationSimilarity);
+            }
+        }
+        return bestMatch;
+    }
+
+    private ScoredCandidate scoreCandidateWithFolderName(List<Integer> folderDurations,
+                                                         AlbumDurationInfo candidate,
+                                                         String normalizedFolderName,
+                                                         MediaFormat preferredFormat,
+                                                         boolean verboseLog) {
+        if (candidate == null) {
+            return null;
+        }
+        if (MusicBrainzReleasePriority.mediaFormatScore(candidate.getMediaFormat()) < 0) {
+            log.debug("跳过纯视频格式候选: {} ({})", candidate.getAlbumTitle(), candidate.getMediaFormat());
+            return null;
+        }
+        // 1. 计算时长序列相似度（使用DTW算法）
+        double durationSimilarity = calculateSimilarityDTW(folderDurations, candidate.getDurations());
+
+        // 2. 计算文件夹名称与专辑名称的相似度
+        String normalizedAlbumTitle = normalizeName(candidate.getAlbumTitle());
+        double nameSimilarity = calculateNameSimilarity(normalizedFolderName, normalizedAlbumTitle);
+
+        // 3. 计算综合得分（权重：时长相似度 70%，名称相似度 30%）
+        double combinedScore = durationSimilarity * 0.7 + nameSimilarity * 0.3;
+
+        // 名称高度匹配时的额外加分
+        if (nameSimilarity >= 0.8) {
+            combinedScore += 0.1;
+            if (verboseLog) {
+                log.info("  ★ 文件夹名称高度匹配，额外加分 (+0.1)");
+            }
+        }
+
+        // 4. 媒体格式匹配加分/扣分
+        if (preferredFormat != MediaFormat.UNKNOWN && candidate.getMediaFormat() != null) {
+            MediaFormat candidateFormat = parseMediaFormat(candidate.getMediaFormat());
+            if (candidateFormat == preferredFormat) {
+                combinedScore += 0.15;
+                if (verboseLog) {
+                    log.info("  ★ 媒体格式完全匹配 ({})，额外加分 (+0.15)", preferredFormat);
+                }
+            } else if (candidateFormat != MediaFormat.UNKNOWN) {
+                combinedScore -= 0.05;
+                if (verboseLog) {
+                    log.info("  ⚠ 媒体格式不匹配 (期望: {}, 实际: {})，扣分 (-0.05)",
+                        preferredFormat, candidateFormat);
+                }
+            }
+        }
+
+        if (verboseLog) {
+            log.info("候选专辑: {} - {} ({}首曲目, 格式: {})",
+                candidate.getAlbumTitle(),
+                candidate.getAlbumArtist(),
+                candidate.getDurations().size(),
+                candidate.getMediaFormat() != null ? candidate.getMediaFormat() : "未知");
+            log.info("  时长序列: {}", formatDurationSequence(candidate.getDurations()));
+            log.info("  时长相似度: {}, 名称相似度: {}, 综合得分: {}",
+                String.format("%.2f", durationSimilarity),
+                String.format("%.2f", nameSimilarity),
+                String.format("%.2f", combinedScore));
+        }
+
+        return new ScoredCandidate(candidate, combinedScore, durationSimilarity);
     }
     
     /**

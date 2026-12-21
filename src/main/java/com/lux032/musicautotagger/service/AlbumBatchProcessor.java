@@ -8,6 +8,7 @@ import com.lux032.musicautotagger.service.llm.LlmArtistSplitter;
 import com.lux032.musicautotagger.util.ArtistCreditSupport;
 import com.lux032.musicautotagger.util.FileSystemUtils;
 import com.lux032.musicautotagger.util.I18nUtil;
+import com.lux032.musicautotagger.util.MetadataUtils;
 
 import java.io.File;
 import java.nio.file.Path;
@@ -459,35 +460,38 @@ public class AlbumBatchProcessor {
             }
         }
 
-        // 指纹未识别的文件（没有 recordingId，使用原标签）：在选定版本里按时长定位，
-        // 批次内追踪已占用的 (discNo:trackNo) 槽位，避免同长度的原唱/伴奏或未识别轨抢占同一位置。
+        // 将尚未完整绑定到当前锁定 Release 的待处理文件对齐到选定版本：
+        // 1) 仅从已完整绑定到锁定 Release 的文件预收集已占用槽位，避免未绑定文件残留的旧源曲号污染槽位；
+        // 2) 两阶段解析：先解析带真实 MB recordingId 的强身份文件并登记槽位，再解析无 recordingId 的文件，
+        //    避免同长度的原唱/伴奏或未识别轨抢占已识别曲目的位置。
         if (!unresolvedAlbum && albumInfo.getReleaseId() != null && !albumInfo.getReleaseId().isEmpty()) {
+            String lockedReleaseId = albumInfo.getReleaseId();
             java.util.Set<String> claimedPositions = new java.util.HashSet<>();
             for (FolderAlbumCache.PendingFile pending : pendingFiles) {
                 MusicMetadata md = (MusicMetadata) pending.getMetadata();
-                if (md != null && md.getRecordingId() != null && !md.getRecordingId().isEmpty()
+                if (isBoundToLockedRelease(md, lockedReleaseId) && !md.isExtraTrack()
                     && md.getTrackNo() != null && !md.getTrackNo().isBlank()) {
-                    String disc = (md.getDiscNo() == null || md.getDiscNo().isBlank()) ? "1" : md.getDiscNo().trim();
-                    claimedPositions.add(disc + ":" + md.getTrackNo().trim());
+                    recordClaimedPosition(claimedPositions, md);
                 }
             }
             LockedReleaseTrackResolver resolver = new LockedReleaseTrackResolver(musicBrainzClient);
+            // Pass 1: 优先解析已识别出 recordingId 但尚未完整绑定到当前锁定 Release 的曲目
             for (FolderAlbumCache.PendingFile pending : pendingFiles) {
                 MusicMetadata md = (MusicMetadata) pending.getMetadata();
-                if (md == null || (md.getRecordingId() != null && !md.getRecordingId().isEmpty())
-                    || md.isExtraTrack()) {
+                if (md == null || isBoundToLockedRelease(md, lockedReleaseId)
+                    || !MetadataUtils.hasMusicBrainzRecordingId(md)) {
                     continue;
                 }
-                MusicMetadata resolved = resolver.resolve(md, md.getDuration(),
-                    albumInfo.getReleaseId(), albumInfo.getReleaseGroupId(),
-                    albumInfo.getAlbumTitle(), albumInfo.getAlbumArtist(),
-                    albumInfo.getReleaseType(), albumInfo.isCompilation(),
-                    claimedPositions).getMetadata();
-                if (resolved != null && resolved.getTrackNo() != null && !resolved.getTrackNo().isBlank()) {
-                    String disc = (resolved.getDiscNo() == null || resolved.getDiscNo().isBlank()) ? "1" : resolved.getDiscNo().trim();
-                    claimedPositions.add(disc + ":" + resolved.getTrackNo().trim());
+                resolvePendingAgainstLockedRelease(pending, md, resolver, albumInfo, lockedReleaseId, claimedPositions);
+            }
+            // Pass 2: 再解析指纹未识别（无有效 MB recordingId）的曲目
+            for (FolderAlbumCache.PendingFile pending : pendingFiles) {
+                MusicMetadata md = (MusicMetadata) pending.getMetadata();
+                if (md == null || isBoundToLockedRelease(md, lockedReleaseId)
+                    || MetadataUtils.hasMusicBrainzRecordingId(md)) {
+                    continue;
                 }
-                pending.setMetadata(resolved);
+                resolvePendingAgainstLockedRelease(pending, md, resolver, albumInfo, lockedReleaseId, claimedPositions);
             }
         }
 
@@ -535,6 +539,8 @@ public class AlbumBatchProcessor {
                     ArtistCreditSupport.applyAlbumArtistCredit(
                         metadata, albumInfo.getAlbumArtist(), albumInfo.getAlbumArtists(), albumArtistPolicy);
                 }
+                boolean hasAuthoritativeDate = releaseTags != null
+                    && releaseTags.getReleaseDate() != null && !releaseTags.getReleaseDate().isBlank();
                 if (unresolvedAlbum) {
                     // 专辑未确定：宁可没有年份，也不能保留旧专辑的年份。
                     // 注意：releaseDate 置空只会让写入逻辑「跳过不写」，原文件的 YEAR 仍会残留，
@@ -543,8 +549,10 @@ public class AlbumBatchProcessor {
                     metadata.setClearReleaseDate(true);
                     metadata.setClearAlbumLevelTags(true);
                     metadata.setClearReleaseType(true);
-                } else if (albumInfo.getReleaseDate() != null && !albumInfo.getReleaseDate().isEmpty()) {
+                } else if (!hasAuthoritativeDate
+                    && albumInfo.getReleaseDate() != null && !albumInfo.getReleaseDate().isEmpty()) {
                     metadata.setReleaseDate(albumInfo.getReleaseDate());
+                    metadata.setClearReleaseDate(false);
                 }
                 
                 // 写入文件（metadata已包含作词、作曲、风格等信息）
@@ -1384,14 +1392,93 @@ public class AlbumBatchProcessor {
             metadata.setAlbumArtist(lockedInfo.getAlbumArtist());
         }
         metadata.setReleaseId(releaseId);
+        boolean hasAuthoritativeDate = false;
         try {
             MusicBrainzClient.ReleaseTagBundle releaseTags = musicBrainzClient.fetchReleaseTagBundle(releaseId);
             if (releaseTags != null) {
                 metadata.setClearAlbumLevelTags(true);
                 releaseTags.applyTo(metadata);
+                hasAuthoritativeDate = releaseTags.getReleaseDate() != null && !releaseTags.getReleaseDate().isBlank();
             }
         } catch (Exception e) {
             log.warn("获取锁定 Release 的专辑级标签失败，将保留当前元数据: {}", e.getMessage());
+        }
+        if (!hasAuthoritativeDate
+            && lockedInfo.getReleaseDate() != null && !lockedInfo.getReleaseDate().isBlank()) {
+            metadata.setReleaseDate(lockedInfo.getReleaseDate());
+            metadata.setClearReleaseDate(false);
+        }
+    }
+
+    /**
+     * 判断待处理文件是否已经完整绑定到当前锁定的 Release（避免已解析条目重复反查，
+     * 同时确保锁定前入队、仅带 recordingId 的曲目级元数据或旧版本附加曲目被正确补齐）。
+     */
+    private static boolean isBoundToLockedRelease(MusicMetadata md, String lockedReleaseId) {
+        if (md == null || lockedReleaseId == null || lockedReleaseId.isBlank()) {
+            return false;
+        }
+        if (!lockedReleaseId.equals(md.getReleaseId())) {
+            return false;
+        }
+        if (md.isExtraTrack()) {
+            return true;
+        }
+        return md.getDiscNo() != null && !md.getDiscNo().isBlank()
+            && md.getTrackNo() != null && !md.getTrackNo().isBlank()
+            && md.getReleaseTrackId() != null && !md.getReleaseTrackId().isBlank();
+    }
+
+    private static void resolvePendingAgainstLockedRelease(FolderAlbumCache.PendingFile pending,
+                                                           MusicMetadata md,
+                                                           LockedReleaseTrackResolver resolver,
+                                                           FolderAlbumCache.CachedAlbumInfo albumInfo,
+                                                           String lockedReleaseId,
+                                                           java.util.Set<String> claimedPositions) {
+        Integer duration = md.getDuration();
+        if ((duration == null || duration <= 0)
+            && md.getLocalPreciseDuration() != null && md.getLocalPreciseDuration() > 0) {
+            duration = (int) Math.round(md.getLocalPreciseDuration());
+        }
+        LockedReleaseTrackResolver.Resolution resolution = resolver.resolve(md, duration,
+            lockedReleaseId, albumInfo.getReleaseGroupId(),
+            albumInfo.getAlbumTitle(), albumInfo.getAlbumArtist(),
+            albumInfo.getReleaseType(), albumInfo.isCompilation(),
+            claimedPositions);
+        MusicMetadata resolved = resolution.getMetadata();
+        if (resolved != null && !resolved.isExtraTrack()
+            && resolved.getTrackNo() != null && !resolved.getTrackNo().isBlank()
+            && (resolution.getMatchType() != MusicBrainzClient.TrackMatchType.UNAVAILABLE
+                || lockedReleaseId.equals(resolved.getReleaseId()))) {
+            recordClaimedPosition(claimedPositions, resolved);
+        }
+        pending.setMetadata(resolved);
+    }
+
+    private static void recordClaimedPosition(java.util.Set<String> claimedPositions, MusicMetadata md) {
+        String disc = normalizeSlotNumber(md.getDiscNo(), "1");
+        String track = normalizeSlotNumber(md.getTrackNo(), null);
+        if (track != null && !track.isEmpty()) {
+            claimedPositions.add(disc + ":" + track);
+        }
+    }
+
+    private static String normalizeSlotNumber(String raw, String fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        String value = raw.trim();
+        int slash = value.indexOf('/');
+        if (slash >= 0) {
+            value = value.substring(0, slash).trim();
+        }
+        if (value.isEmpty()) {
+            return fallback;
+        }
+        try {
+            return String.valueOf(Integer.parseInt(value));
+        } catch (NumberFormatException ignored) {
+            return value;
         }
     }
 

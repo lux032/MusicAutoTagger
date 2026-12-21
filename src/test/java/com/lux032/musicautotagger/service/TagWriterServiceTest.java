@@ -482,6 +482,45 @@ class TagWriterServiceTest {
         assertEquals("VVXX02075B00Z", bundle.getCatalogNumber());
         assertEquals("2026-07-08", bundle.getOriginalReleaseDate());
         assertEquals("2026", bundle.getOriginalYear());
+        assertEquals("Digital Media", bundle.getMediaFormat());
+    }
+
+    @Test
+    void releaseTagBundleAppliesAuthoritativeDateAndFallbackMediaFormatWithoutOverwritingTrackMedium() throws Exception {
+        String json = """
+            {
+              "date":"2012-09-06",
+              "status":"Official",
+              "country":"XW",
+              "media":[
+                {"position":1,"format":"CD"},
+                {"position":2,"format":"Digital Media"}
+              ],
+              "release-group":{"primary-type":"Album","secondary-types":[],"first-release-date":"2012-09-06"}
+            }
+            """;
+        JsonNode release = new ObjectMapper().readTree(json);
+        MusicBrainzClient client = new MusicBrainzClient(MusicConfig.getInstance());
+        MusicBrainzClient.ReleaseTagBundle bundle = client.parseReleaseTagBundle(release);
+
+        assertEquals("2012-09-06", bundle.getReleaseDate());
+        assertEquals("CD", bundle.getMediaFormat());
+        assertEquals("2", bundle.getDiscTotal());
+
+        MusicMetadata fallbackMeta = new MusicMetadata();
+        fallbackMeta.setReleaseDate("2016");
+        fallbackMeta.setClearReleaseDate(true);
+        bundle.applyTo(fallbackMeta);
+        assertEquals("2012-09-06", fallbackMeta.getReleaseDate());
+        assertFalse(fallbackMeta.isClearReleaseDate());
+        assertEquals("CD", fallbackMeta.getMediaFormat());
+
+        MusicMetadata trackMediumMeta = new MusicMetadata();
+        trackMediumMeta.setReleaseDate("2016");
+        trackMediumMeta.setMediaFormat("Digital Media");
+        bundle.applyTo(trackMediumMeta);
+        assertEquals("2012-09-06", trackMediumMeta.getReleaseDate());
+        assertEquals("Digital Media", trackMediumMeta.getMediaFormat());
     }
 
     @Test
