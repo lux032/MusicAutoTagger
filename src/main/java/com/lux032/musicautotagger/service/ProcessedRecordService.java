@@ -33,8 +33,9 @@ import java.util.function.Supplier;
  * 处理记录管理（Web「处理记录」页面的业务层）。
  *
  * 两个写操作的语义：
- *  - 删除记录（forget）：只删 processed_files 中的记录，源文件下次被扫描到（重启 / 恢复监控）时会重新处理；
- *  - 重新识别（reidentify）：删除记录 + 清掉所在专辑目录的内存缓存 + 立即把仍在监控目录中的源文件重新入队。
+ *  - 删除记录（forget）：删 processed_files 中的记录并同步清理所在专辑目录的全部文件夹级内存缓存，
+ *    源文件下次被扫描到（重启 / 恢复监控）时会干净地重新处理；
+ *  - 重新识别（reidentify）：删除记录 + 清理所在专辑目录的全部文件夹级内存缓存 + 立即把仍在监控目录中的源文件重新入队。
  * 两者都不会删除或移动任何音频文件。
  */
 @Slf4j
@@ -58,6 +59,9 @@ public class ProcessedRecordService {
     private MusicBrainzClient musicBrainzClient;
     private AudioFingerprintService fingerprintService;
     private TagWriterService tagWriter;
+    private QuickScanService quickScanService;
+    private AudioFileProcessorService audioFileProcessorService;
+    private AlbumBatchProcessor albumBatchProcessor;
     private final Set<String> acoustIdSubmitInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** 按 (mbReleaseId, archivedDirHint) 查找同 Release 活跃幕后人员补录卡片 ID（可选）。 */
     private java.util.function.BiFunction<String, String, String> activeCreditsContributionLookup;
@@ -104,6 +108,18 @@ public class ProcessedRecordService {
 
     public void setTagWriter(TagWriterService tagWriter) {
         this.tagWriter = tagWriter;
+    }
+
+    public void setQuickScanService(QuickScanService quickScanService) {
+        this.quickScanService = quickScanService;
+    }
+
+    public void setAudioFileProcessorService(AudioFileProcessorService audioFileProcessorService) {
+        this.audioFileProcessorService = audioFileProcessorService;
+    }
+
+    public void setAlbumBatchProcessor(AlbumBatchProcessor albumBatchProcessor) {
+        this.albumBatchProcessor = albumBatchProcessor;
     }
 
     public boolean isAcoustIdClientKeySet() {
@@ -429,11 +445,12 @@ public class ProcessedRecordService {
         return result;
     }
 
-    /** 仅删除记录（同时登记原成功归档路径，便于之后重扫时清理旧文件）。 */
+    /** 删除记录并同步清理涉及专辑目录的全部文件夹级内存缓存（同时登记原成功归档路径，便于之后重扫时清理旧文件）。 */
     public Map<String, Object> forget(List<ProcessedRecord> targets) {
         recordReplacements(targets);
+        clearFolderCachesForRecords(targets);
         int removed = logger.removeProcessedRecords(paths(targets));
-        log.info("通过处理记录页删除了 {} 条记录", removed);
+        log.info("通过处理记录页删除了 {} 条记录并清理了相关目录缓存", removed);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("removed", removed);
         return result;
@@ -447,7 +464,6 @@ public class ProcessedRecordService {
 
         List<ProcessedRecord> monitorTargets = new ArrayList<>();
         List<File> monitorFiles = new ArrayList<>();
-        Set<String> monitorAlbumRoots = new LinkedHashSet<>();
         List<ProcessedRecord> stagedTargets = new ArrayList<>();
         List<ProcessedRecord> deadTargets = new ArrayList<>();
         int skippedUnderReview = 0;
@@ -467,9 +483,6 @@ public class ProcessedRecordService {
                 }
                 monitorTargets.add(r);
                 monitorFiles.add(file);
-                File root = fileSystemUtils != null ? fileSystemUtils.getAlbumRootDirectory(file) : file.getParentFile();
-                if (root != null) monitorAlbumRoots.add(root.getAbsolutePath());
-                if (file.getParentFile() != null) monitorAlbumRoots.add(file.getParentFile().getAbsolutePath());
             } else if ((hasSource || hasTarget) && recoveryService != null) {
                 stagedTargets.add(r);
             } else {
@@ -487,10 +500,7 @@ public class ProcessedRecordService {
             queued = monitor.requeueFiles(monitorFiles, () -> {
                 // Clear caches and persist old target paths before deleting records.
                 recordReplacements(monitorTargets);
-                for (String root : monitorAlbumRoots) {
-                    if (folderAlbumCache != null) folderAlbumCache.clearFolderCache(root);
-                    if (coverArtService != null) coverArtService.clearFolderCache(root);
-                }
+                clearFolderCachesForRecords(monitorTargets);
                 removedCount[0] = logger.removeProcessedRecords(paths(monitorTargets));
             });
             removed += removedCount[0];
@@ -499,10 +509,14 @@ public class ProcessedRecordService {
             }
         }
 
+        if (!stagedTargets.isEmpty()) {
+            clearFolderCachesForRecords(stagedTargets);
+        }
         int recoveryQueued = submitStagedReidentify(stagedTargets);
         removed += recoveryQueued;
 
         if (!deadTargets.isEmpty()) {
+            clearFolderCachesForRecords(deadTargets);
             int deadRemoved = logger.removeProcessedRecords(paths(deadTargets));
             removed += deadRemoved;
             for (ProcessedRecord r : deadTargets) {
@@ -523,6 +537,119 @@ public class ProcessedRecordService {
         result.put("notQueued", Math.max(0, targets.size() - totalQueued));
         result.put("monitoringPaused", isMonitoringPaused());
         return result;
+    }
+
+    /**
+     * 同步清理涉及目录的全部文件夹级内存缓存及文件监控防抖记录。
+     * 覆盖专辑根目录、当前碟片目录及其同专辑其余兄弟碟片子目录的绝对路径与规范路径，
+     * 并在与处理线程相同的 folderLock 临界区内串行化 pending 清理与缓存失效（遵循 folderLock -> folderAlbumCache 锁序）。
+     */
+    private void clearFolderCachesForRecords(Collection<ProcessedRecord> records) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        Path monitorRoot = monitorRoot();
+        Set<String> folderKeys = new LinkedHashSet<>();
+        List<String> recordPaths = new ArrayList<>(records.size());
+        for (ProcessedRecord r : records) {
+            if (r == null || r.filePath == null || r.filePath.isBlank()) {
+                continue;
+            }
+            recordPaths.add(r.filePath);
+            File file = new File(r.filePath);
+            if (isLooseFileInMonitorRoot(file, monitorRoot)) {
+                continue;
+            }
+            File parent = file.getParentFile();
+            File albumRoot = fileSystemUtils != null
+                ? fileSystemUtils.getAlbumRootDirectory(file)
+                : FileSystemUtils.resolveAlbumRootForFolder(parent, config == null ? null : config.getMonitorDirectory());
+            addAlbumAndSiblingDiscKeys(folderKeys, albumRoot, monitorRoot);
+            addFolderKeyVariants(folderKeys, parent, monitorRoot);
+        }
+
+        for (String key : folderKeys) {
+            clearSingleFolderKey(key);
+        }
+
+        FileMonitorService monitor = monitorSupplier != null ? monitorSupplier.get() : null;
+        if (monitor != null && !recordPaths.isEmpty()) {
+            monitor.clearDebounceForPaths(recordPaths);
+        }
+    }
+
+    private void clearSingleFolderKey(String key) {
+        Runnable invalidate = () -> {
+            if (albumBatchProcessor != null) {
+                albumBatchProcessor.discardPendingFiles(key);
+            }
+            if (folderAlbumCache != null) {
+                folderAlbumCache.clearFolderCache(key);
+            }
+            if (coverArtService != null) {
+                coverArtService.clearFolderCache(key);
+            }
+            if (quickScanService != null) {
+                quickScanService.clearFolderCache(key);
+            }
+            if (fileSystemUtils != null) {
+                fileSystemUtils.invalidateInspection(key);
+            }
+            if (audioFileProcessorService != null) {
+                audioFileProcessorService.clearFolderRuntimeStateSingleKey(key);
+            }
+        };
+        if (folderAlbumCache != null) {
+            synchronized (folderAlbumCache.folderLock(key)) {
+                invalidate.run();
+            }
+        } else {
+            invalidate.run();
+        }
+    }
+
+    private static void addAlbumAndSiblingDiscKeys(Set<String> keys, File albumRoot, Path monitorRoot) {
+        if (albumRoot == null) {
+            return;
+        }
+        Path norm = canonicalOrNormalized(albumRoot);
+        if (monitorRoot != null && norm.equals(monitorRoot)) {
+            return;
+        }
+        addFolderKeyVariants(keys, albumRoot, monitorRoot);
+        if (albumRoot.isDirectory()) {
+            File[] children = albumRoot.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    if (child.isDirectory() && FileSystemUtils.isDiscFolderName(child.getName())) {
+                        addFolderKeyVariants(keys, child, monitorRoot);
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean isLooseFileInMonitorRoot(File file, Path monitorRoot) {
+        if (file == null) {
+            return false;
+        }
+        if (fileSystemUtils != null) {
+            return fileSystemUtils.isLooseFileInMonitorRoot(file);
+        }
+        File parent = file.getParentFile();
+        return monitorRoot != null && parent != null && canonicalOrNormalized(parent).equals(monitorRoot);
+    }
+
+    private static void addFolderKeyVariants(Set<String> keys, File dir, Path monitorRoot) {
+        if (dir == null) {
+            return;
+        }
+        Path norm = canonicalOrNormalized(dir);
+        if (monitorRoot != null && norm.equals(monitorRoot)) {
+            return;
+        }
+        keys.add(dir.getAbsolutePath());
+        keys.add(norm.toString());
     }
 
     private void invalidateMbReleaseCacheForRecords(List<ProcessedRecord> targets) {

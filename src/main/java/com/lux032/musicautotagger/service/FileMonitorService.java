@@ -3,6 +3,7 @@ package com.lux032.musicautotagger.service;
 import lombok.extern.slf4j.Slf4j;
 import com.lux032.musicautotagger.config.MusicConfig;
 import com.lux032.musicautotagger.model.ProcessResult;
+import com.lux032.musicautotagger.util.AudioFileOrdering;
 import com.lux032.musicautotagger.util.I18nUtil;
 import com.lux032.musicautotagger.util.FileSystemUtils;
 
@@ -21,13 +22,15 @@ import java.util.function.Predicate;
 public class FileMonitorService {
     
     private final MusicConfig config;
+    private final FileSystemUtils fileSystemUtils;
     private final WatchService watchService;
     private final ExecutorService watcherExecutorService;  // 用于长期运行的监控线程
-    private final ScheduledExecutorService fileCheckExecutorService;  // 有界定时池：用于非阻塞文件稳定性轮询与增量补扫
+    private final ScheduledExecutorService fileCheckExecutorService;  // 有界定时池：用于非阻塞文件/目录稳定性轮询与增量补扫
     private final BlockingQueue<File> fileQueue;
     private final BlockingQueue<FailedFile> failedFileQueue;  // 失败文件重试队列
     private final Map<String, Long> processedFiles;
     private final Set<String> activeQueuedPaths = ConcurrentHashMap.newKeySet(); // 队列与稳定检测中的去重集合
+    private final Map<String, PendingFolderState> pendingStableFolders = new ConcurrentHashMap<>(); // 专辑目录静默稳定追踪表
     private final Set<String> supportedExtensions;
     private final ProcessedFileLogger processedLogger;
     private final Map<WatchKey, Path> watchKeys;
@@ -51,20 +54,20 @@ public class FileMonitorService {
             return;
         }
         Set<String> activeFolders = new HashSet<>();
-        FileSystemUtils fsUtils = new FileSystemUtils(config);
         for (File queued : fileQueue) {
-            addActiveFolderCandidates(activeFolders, queued, fsUtils);
+            addActiveFolderCandidates(activeFolders, queued, fileSystemUtils);
         }
         for (FailedFile failed : failedFileQueue) {
             if (failed != null) {
-                addActiveFolderCandidates(activeFolders, failed.getFile(), fsUtils);
+                addActiveFolderCandidates(activeFolders, failed.getFile(), fileSystemUtils);
             }
         }
         for (String pathStr : activeQueuedPaths) {
             if (pathStr != null && !pathStr.isBlank()) {
-                addActiveFolderCandidates(activeFolders, new File(pathStr), fsUtils);
+                addActiveFolderCandidates(activeFolders, new File(pathStr), fileSystemUtils);
             }
         }
+        activeFolders.addAll(pendingStableFolders.keySet());
         notifier.flushPendingAlbumsExcept(activeFolders);
     }
 
@@ -93,10 +96,32 @@ public class FileMonitorService {
     // 这里只需留一点余量，不必再用 5 秒
     private static final long PROCESS_INTERVAL = 2000;
     private static final int MAX_STABILITY_CHECKS = 60;
+    private static final long FOLDER_STABILITY_POLL_MS = 500L;
+    private static final long TEMP_DEFERRED_POLL_MS = 5000L;
+    private volatile long folderStabilityPollMsOverride = -1L;
+    private volatile long folderStabilityMaxWaitMsOverride = -1L;
     private final int maxFileRetries; // 单个文件最大重试次数（从配置读取）
+
+    void setFolderStabilityTimingsForTesting(long pollMs, long maxWaitMs) {
+        this.folderStabilityPollMsOverride = pollMs;
+        this.folderStabilityMaxWaitMsOverride = maxWaitMs;
+    }
+
+    private long resolveFolderPollIntervalMs() {
+        return folderStabilityPollMsOverride > 0L ? folderStabilityPollMsOverride : FOLDER_STABILITY_POLL_MS;
+    }
+
+    private long resolveFolderMaxWaitNanos(int stabilitySec) {
+        if (folderStabilityMaxWaitMsOverride > 0L) {
+            return TimeUnit.MILLISECONDS.toNanos(folderStabilityMaxWaitMsOverride);
+        }
+        long maxWaitSec = Math.min(300L, Math.max(60L, (long) stabilitySec * 6L));
+        return TimeUnit.SECONDS.toNanos(maxWaitSec);
+    }
     
     public FileMonitorService(MusicConfig config, ProcessedFileLogger processedLogger) throws IOException {
         this.config = config;
+        this.fileSystemUtils = new FileSystemUtils(config);
         this.maxFileRetries = config.getMaxRetries(); // 从配置读取最大重试次数
         this.watchService = FileSystems.getDefault().newWatchService();
         // 分离长期运行的守护线程和短期任务线程
@@ -176,6 +201,7 @@ public class FileMonitorService {
             closed = true;
             running = false;
         }
+        pendingStableFolders.clear();
         watcherExecutorService.shutdownNow();
         
         try {
@@ -289,13 +315,17 @@ public class FileMonitorService {
                     if (dir == null) continue;
                     Path fullPath = dir.resolve(filename);
                     
-                    // 如果是新建/移入的目录,递归注册监控并补扫目录内已存在的音频文件（修复 mv 整目录漏扫）
+                    // 如果是新建/移入的目录,递归注册监控并交由目录稳定追踪（或关闭防抖时补扫）
                     if (kind == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(fullPath)) {
                         try {
                             registerDirectoryRecursively(fullPath);
                             log.info(I18nUtil.getMessage("monitor.new.subdirectory"), fullPath);
                             if (!paused) {
-                                scheduleDirectoryRescan(fullPath);
+                                if (config.getFolderStabilitySeconds() > 0) {
+                                    scheduleFolderStabilityForDirectoryTree(fullPath);
+                                } else {
+                                    scheduleDirectoryRescan(fullPath);
+                                }
                             }
                         } catch (IOException e) {
                             log.error(I18nUtil.getMessage("monitor.register.failed"), fullPath, e);
@@ -309,6 +339,10 @@ public class FileMonitorService {
                             continue;
                         }
                         handleFileEvent(fullPath, kind);
+                    } else if (!paused && config.getFolderStabilitySeconds() > 0
+                        && (kind == StandardWatchEventKinds.ENTRY_DELETE || !Files.isDirectory(fullPath))) {
+                        // 非音频辅助文件（如 .part / .cue / 封面）写入或删除/重命名时刷新/唤醒同目录静默追踪
+                        handleAuxiliaryOrDeleteEvent(fullPath, kind);
                     }
                 }
                 
@@ -352,6 +386,22 @@ public class FileMonitorService {
             return;
         }
 
+        // 专辑子目录内的新增/修改事件走目录级静默稳定窗口（监控根散曲仍保持单文件稳定检测，不拖慢单曲入库）
+        File fileObj = filePath.toFile();
+        if (config.getFolderStabilitySeconds() > 0 && !fileSystemUtils.isLooseFileInMonitorRoot(fileObj)) {
+            if ((processedLogger != null && processedLogger.isFileProcessed(fileObj)) || shouldSkipForReview(fileObj)) {
+                return;
+            }
+            File albumRoot = fileSystemUtils.getAlbumRootDirectory(fileObj);
+            if (albumRoot != null && albumRoot.isDirectory()) {
+                if (kind == StandardWatchEventKinds.ENTRY_CREATE) {
+                    log.info(I18nUtil.getMessage("monitor.new.file"), filePath.getFileName());
+                }
+                scheduleFolderStabilityCheck(albumRoot);
+                return;
+            }
+        }
+
         long currentTime = System.currentTimeMillis();
         if (kind == StandardWatchEventKinds.ENTRY_CREATE) {
             Long lastProcessTime = processedFiles.get(filePathStr);
@@ -377,6 +427,508 @@ public class FileMonitorService {
                 }
             } catch (IOException ignored) {
             }
+        }
+    }
+
+    /**
+     * 新建或移入目录树（例如 mv Artist/ 或单个专辑目录）时，为其中每个独立专辑根目录注册静默稳定检测。
+     * 使用容错 walkFileTree，单个子目录消失或不可读时不中断其余合法专辑根的登记。
+     */
+    private void scheduleFolderStabilityForDirectoryTree(Path dirPath) {
+        if (!running || closed || dirPath == null || !Files.isDirectory(dirPath)) {
+            return;
+        }
+        Set<File> roots = new LinkedHashSet<>();
+        File dirFile = dirPath.toFile();
+        File resolvedSelf = FileSystemUtils.resolveAlbumRootForFolder(dirFile, config.getMonitorDirectory());
+        if (resolvedSelf != null && resolvedSelf.isDirectory()) {
+            roots.add(resolvedSelf);
+        }
+        try {
+            Files.walkFileTree(dirPath, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path sub, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    File subFile = sub.toFile();
+                    if (!FileSystemUtils.isDiscFolderName(subFile.getName())) {
+                        File root = FileSystemUtils.resolveAlbumRootForFolder(subFile, config.getMonitorDirectory());
+                        if (root != null && root.isDirectory()) {
+                            roots.add(root);
+                        }
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    log.debug("遍历新建目录树跳过不可访问路径: {} - {}", file, exc == null ? "" : exc.getMessage());
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+                    if (exc != null) {
+                        log.debug("遍历新建目录树子目录异常（已忽略并继续）: {} - {}", dir, exc.getMessage());
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            log.debug("遍历新建目录树收集专辑根失败: {} - {}", dirPath, e.getMessage());
+        }
+        for (File albumRoot : roots) {
+            scheduleFolderStabilityCheck(albumRoot);
+        }
+    }
+
+    private void handleAuxiliaryOrDeleteEvent(Path filePath, WatchEvent.Kind<?> kind) {
+        if (filePath == null) {
+            return;
+        }
+        File parent = filePath.toFile().getParentFile();
+        if (parent == null) {
+            return;
+        }
+        File albumRoot = FileSystemUtils.resolveAlbumRootForFolder(parent, config.getMonitorDirectory());
+        if (albumRoot == null || !albumRoot.isDirectory()) {
+            return;
+        }
+        Path monitorRootNorm = Paths.get(config.getMonitorDirectory()).toAbsolutePath().normalize();
+        Path albumRootNorm = albumRoot.toPath().toAbsolutePath().normalize();
+        if (albumRootNorm.equals(monitorRootNorm)) {
+            return;
+        }
+
+        String key = albumRootNorm.toString();
+        long nowNanos = System.nanoTime();
+        long[] wakeToken = {-1L};
+        boolean[] existed = {false};
+        pendingStableFolders.computeIfPresent(key, (k, existing) -> {
+            existed[0] = true;
+            existing.eventGeneration++;
+            existing.lastEventNanos = nowNanos;
+            if (existing.tempDeferred) {
+                existing.tempDeferred = false;
+                existing.tempWaitWarned = false;
+                existing.firstSeenNanos = nowNanos;
+                existing.pollToken++;
+                wakeToken[0] = existing.pollToken;
+            }
+            return existing;
+        });
+
+        if (wakeToken[0] >= 0L) {
+            log.debug("检测到临时文件状态变化，提前唤醒专辑目录静默检测: {}", albumRoot.getName());
+            scheduleNextFolderPoll(key, wakeToken[0], resolveFolderPollIntervalMs());
+            return;
+        }
+
+        if (!existed[0] && kind == StandardWatchEventKinds.ENTRY_DELETE) {
+            Path fileName = filePath.getFileName();
+            if (fileName != null && FileSystemUtils.isTempDownloadFileName(fileName.toString())) {
+                scheduleFolderStabilityCheck(albumRoot);
+            }
+        }
+    }
+
+    /**
+     * 为专辑根目录登记/刷新文件夹级静默稳定检查（watcher 线程仅推进代次与时间戳，不做整夹 stat 扫描）。
+     */
+    private void scheduleFolderStabilityCheck(File albumRoot) {
+        if (!running || closed || albumRoot == null || !albumRoot.isDirectory()) {
+            return;
+        }
+        String folderKey = albumRoot.toPath().toAbsolutePath().normalize().toString();
+        long nowNanos = System.nanoTime();
+        long[] tokenToSchedule = {-1L};
+        boolean[] newlyRegistered = {false};
+        pendingStableFolders.compute(folderKey, (k, existing) -> {
+            if (existing == null) {
+                PendingFolderState created = new PendingFolderState(albumRoot, nowNanos);
+                newlyRegistered[0] = true;
+                tokenToSchedule[0] = created.pollToken;
+                return created;
+            }
+            existing.eventGeneration++;
+            existing.lastEventNanos = nowNanos;
+            if (existing.tempDeferred) {
+                existing.tempDeferred = false;
+                existing.tempWaitWarned = false;
+                existing.firstSeenNanos = nowNanos;
+                existing.pollToken++;
+                tokenToSchedule[0] = existing.pollToken;
+            }
+            return existing;
+        });
+        if (tokenToSchedule[0] >= 0L) {
+            if (newlyRegistered[0]) {
+                log.debug("已登记专辑目录静默稳定检测（{}秒）: {}",
+                    config.getFolderStabilitySeconds(), albumRoot.getName());
+            }
+            scheduleNextFolderPoll(folderKey, tokenToSchedule[0], resolveFolderPollIntervalMs());
+        }
+    }
+
+    private void scheduleNextFolderPoll(String folderKey, long expectedToken, long delayMs) {
+        if (!running || closed) {
+            pendingStableFolders.remove(folderKey);
+            return;
+        }
+        try {
+            fileCheckExecutorService.schedule(() -> checkFolderStability(folderKey, expectedToken),
+                Math.max(50L, delayMs), TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            pendingStableFolders.remove(folderKey);
+        }
+    }
+
+    private void checkFolderStability(String folderKey, long expectedToken) {
+        final long[] meta = new long[2]; // [0]=observedGen, [1]=matched(1/0)
+        final FileSystemUtils.FolderAudioSnapshot[] prevPolledHolder = new FileSystemUtils.FolderAudioSnapshot[1];
+        final File[] albumRootHolder = new File[1];
+        final boolean[] pausedHold = {false};
+        final long[] pausedNextToken = {-1L};
+
+        pendingStableFolders.computeIfPresent(folderKey, (k, state) -> {
+            if (state.pollToken != expectedToken) {
+                return state;
+            }
+            if (!running || closed || !state.albumRoot.isDirectory()) {
+                return null;
+            }
+            if (paused) {
+                state.pollToken++;
+                pausedNextToken[0] = state.pollToken;
+                pausedHold[0] = true;
+                return state;
+            }
+            meta[0] = state.eventGeneration;
+            meta[1] = 1L;
+            prevPolledHolder[0] = state.lastPolledSnapshot;
+            albumRootHolder[0] = state.albumRoot;
+            return state;
+        });
+
+        if (pausedHold[0]) {
+            scheduleNextFolderPoll(folderKey, pausedNextToken[0], 1000L);
+            return;
+        }
+        if (meta[1] == 0L || albumRootHolder[0] == null) {
+            return;
+        }
+
+        long observedGen = meta[0];
+        File albumRoot = albumRootHolder[0];
+        FileSystemUtils.FolderAudioSnapshot previousPolled = prevPolledHolder[0];
+
+        // 在 map 锁外采集目录快照与受限音频列表，避免阻塞事件线程
+        FileSystemUtils.FolderAudioCapture capture = fileSystemUtils.captureFolderAudio(albumRoot, false);
+        FileSystemUtils.FolderAudioSnapshot current = capture.getSnapshot();
+        long nowNanos = System.nanoTime();
+
+        int stabilitySec = Math.max(0, config.getFolderStabilitySeconds());
+        long stabilityNanos = TimeUnit.SECONDS.toNanos(stabilitySec);
+        long maxWaitNanos = resolveFolderMaxWaitNanos(stabilitySec);
+        long pollIntervalMs = resolveFolderPollIntervalMs();
+
+        @SuppressWarnings("unchecked")
+        final List<File>[] filesToAdmit = new List[1];
+        final long[] nextToken = {-1L};
+        final long[] nextDelayMs = {-1L};
+        final String[] outcome = {null};
+        final int[] admittedCount = {0};
+
+        pendingStableFolders.computeIfPresent(folderKey, (k, state) -> {
+            if (state.pollToken != expectedToken) {
+                return state;
+            }
+            if (!running || closed || !state.albumRoot.isDirectory()) {
+                return null;
+            }
+            if (paused) {
+                state.pollToken++;
+                nextToken[0] = state.pollToken;
+                nextDelayMs[0] = 1000L;
+                return state;
+            }
+
+            boolean genAdvanced = state.eventGeneration != observedGen;
+            boolean maxWaitReached = (nowNanos - state.firstSeenNanos) >= maxWaitNanos;
+            boolean firstPoll = (state.lastPolledSnapshot == null);
+            boolean snapshotChanged = firstPoll || !current.equals(state.lastPolledSnapshot);
+            boolean hasTemp = current.hasTempFiles();
+            boolean hasZeroByte = current.hasZeroByteAudio();
+            boolean busy = genAdvanced || snapshotChanged || hasTemp || hasZeroByte;
+
+            // 超时策略在 busy 与 quiet-wait 两个分支均统一生效
+            if (maxWaitReached) {
+                state.lastPolledSnapshot = current;
+                if (hasTemp) {
+                    // 存在临时文件时保留低频延迟追踪态，待临时文件移除（ENTRY_DELETE 或轮询）后自动恢复放行
+                    state.tempDeferred = true;
+                    if (!state.tempWaitWarned) {
+                        state.tempWaitWarned = true;
+                        outcome[0] = "TEMP_DEFERRED";
+                    }
+                    state.pollToken++;
+                    nextToken[0] = state.pollToken;
+                    nextDelayMs[0] = Math.min(TEMP_DEFERRED_POLL_MS, Math.max(pollIntervalMs * 2L, 500L));
+                    return state;
+                }
+                if (current.getAudioFileCount() == 0) {
+                    outcome[0] = "TIMEOUT_EMPTY";
+                    return null;
+                }
+                List<File> stableFiles = selectStableUnadmittedFiles(
+                    state.albumRoot, capture.getAudioFiles(), previousPolled, current, state.admittedAudioSignatures);
+                int alreadyAdmittedStable = countUnchangedAdmittedFiles(current, state.admittedAudioSignatures);
+                boolean allAudioAccounted = !genAdvanced
+                    && !hasZeroByte
+                    && (stableFiles.size() + alreadyAdmittedStable >= current.getAudioFileCount());
+                if (!stableFiles.isEmpty()) {
+                    recordAdmittedSignatures(state.albumRoot, stableFiles, current, state.admittedAudioSignatures);
+                    filesToAdmit[0] = stableFiles;
+                    admittedCount[0] = stableFiles.size();
+                }
+                if (allAudioAccounted) {
+                    outcome[0] = "TIMEOUT_ADMIT_ALL";
+                    return null;
+                }
+                // 仍有正在增长或刚出现的文件：只放行已稳定文件，其余重置等待窗口继续观察，绝不放行半截文件
+                state.firstSeenNanos = nowNanos;
+                state.lastSnapshotChangedNanos = nowNanos;
+                state.tempDeferred = false;
+                state.tempWaitWarned = false;
+                state.pollToken++;
+                nextToken[0] = state.pollToken;
+                nextDelayMs[0] = pollIntervalMs;
+                outcome[0] = stableFiles.isEmpty() ? "TIMEOUT_DEFER_GROWING" : "TIMEOUT_ADMIT_PARTIAL";
+                return state;
+            }
+
+            if (busy) {
+                state.tempDeferred = false;
+                state.tempWaitWarned = false;
+                if (firstPoll) {
+                    state.lastPolledSnapshot = current;
+                    state.lastSnapshotChangedNanos = (hasTemp || hasZeroByte) ? nowNanos : state.lastEventNanos;
+                } else if (snapshotChanged || hasTemp || hasZeroByte) {
+                    state.lastPolledSnapshot = current;
+                    state.lastSnapshotChangedNanos = nowNanos;
+                }
+                state.pollToken++;
+                nextToken[0] = state.pollToken;
+                nextDelayMs[0] = pollIntervalMs;
+                return state;
+            }
+
+            state.tempDeferred = false;
+            state.tempWaitWarned = false;
+            long lastActivityNanos = Math.max(state.lastEventNanos, state.lastSnapshotChangedNanos);
+            long quietNanos = nowNanos - lastActivityNanos;
+            if (quietNanos < stabilityNanos) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(stabilityNanos - quietNanos);
+                long remainingToMaxMs = Math.max(50L, TimeUnit.NANOSECONDS.toMillis(maxWaitNanos - (nowNanos - state.firstSeenNanos)));
+                state.pollToken++;
+                nextToken[0] = state.pollToken;
+                nextDelayMs[0] = Math.min(pollIntervalMs, Math.min(remainingToMaxMs, Math.max(50L, remainingMs)));
+                return state;
+            }
+
+            // 原子移除并仅放行本次校验快照中尚未放行的稳定文件集合
+            List<File> toAdmit = filterUnadmittedFiles(state.albumRoot, capture.getAudioFiles(), current, state.admittedAudioSignatures);
+            if (!toAdmit.isEmpty()) {
+                filesToAdmit[0] = toAdmit;
+                admittedCount[0] = toAdmit.size();
+                outcome[0] = "STABLE_ADMIT";
+            }
+            return null;
+        });
+
+        if ("TEMP_DEFERRED".equals(outcome[0])) {
+            log.warn("目录长时间存在临时文件，转入低频等待（临时文件清理后将自动恢复入队）: {}",
+                albumRoot.getName());
+        } else if ("TIMEOUT_EMPTY".equals(outcome[0])) {
+            log.warn("目录长时间无有效音频文件，结束静默等待: {}", albumRoot.getName());
+        } else if ("TIMEOUT_ADMIT_ALL".equals(outcome[0])) {
+            log.warn("目录持续收到辅助事件超过最大等待时长（{}秒），放行 {} 个已稳定音频文件: {}",
+                TimeUnit.NANOSECONDS.toSeconds(maxWaitNanos), admittedCount[0], albumRoot.getName());
+        } else if ("TIMEOUT_ADMIT_PARTIAL".equals(outcome[0])) {
+            log.warn("目录持续变动超过最大等待时长（{}秒），先放行 {} 个已稳定文件，仍在增长的文件继续等待: {}",
+                TimeUnit.NANOSECONDS.toSeconds(maxWaitNanos), admittedCount[0], albumRoot.getName());
+        } else if ("TIMEOUT_DEFER_GROWING".equals(outcome[0])) {
+            log.warn("目录内音频文件仍在持续写入（已达 {} 秒上限），暂不放行半截文件，继续等待稳定: {}",
+                TimeUnit.NANOSECONDS.toSeconds(maxWaitNanos), albumRoot.getName());
+        } else if ("STABLE_ADMIT".equals(outcome[0])) {
+            log.info("专辑目录已静默稳定（{}秒，共 {} 个音乐文件），准备整体入队: {}",
+                stabilitySec, admittedCount[0], albumRoot.getName());
+        }
+
+        if (nextToken[0] >= 0L) {
+            scheduleNextFolderPoll(folderKey, nextToken[0], nextDelayMs[0]);
+        }
+        if (filesToAdmit[0] != null && !filesToAdmit[0].isEmpty()) {
+            enqueueVerifiedFiles(albumRoot, filesToAdmit[0], current);
+        }
+    }
+
+    private static String relativeKeyOf(Path rootPath, File file) {
+        try {
+            return rootPath.relativize(file.toPath().toAbsolutePath().normalize())
+                .toString().replace('\\', '/');
+        } catch (IllegalArgumentException e) {
+            return file.getAbsolutePath().replace('\\', '/');
+        }
+    }
+
+    private static List<File> selectStableUnadmittedFiles(
+            File albumRoot,
+            List<File> currentFiles,
+            FileSystemUtils.FolderAudioSnapshot previousPolled,
+            FileSystemUtils.FolderAudioSnapshot current,
+            Map<String, String> admittedSignatures) {
+        if (previousPolled == null || currentFiles == null || currentFiles.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Path rootPath = albumRoot.toPath().toAbsolutePath().normalize();
+        List<File> stable = new ArrayList<>();
+        Map<String, String> currentSigs = current.getAudioEntrySignatures();
+        Map<String, String> prevSigs = previousPolled.getAudioEntrySignatures();
+        for (File file : currentFiles) {
+            if (file == null) continue;
+            String relKey = relativeKeyOf(rootPath, file);
+            String curSig = currentSigs.get(relKey);
+            if (curSig == null || curSig.startsWith("0|")) {
+                continue;
+            }
+            if (curSig.equals(admittedSignatures.get(relKey))) {
+                continue;
+            }
+            if (curSig.equals(prevSigs.get(relKey))) {
+                stable.add(file);
+            }
+        }
+        return stable;
+    }
+
+    private static int countUnchangedAdmittedFiles(FileSystemUtils.FolderAudioSnapshot current,
+                                                   Map<String, String> admittedSignatures) {
+        if (admittedSignatures.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (Map.Entry<String, String> entry : current.getAudioEntrySignatures().entrySet()) {
+            if (entry.getValue().equals(admittedSignatures.get(entry.getKey()))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void recordAdmittedSignatures(File albumRoot,
+                                                 List<File> files,
+                                                 FileSystemUtils.FolderAudioSnapshot current,
+                                                 Map<String, String> admittedSignatures) {
+        Path rootPath = albumRoot.toPath().toAbsolutePath().normalize();
+        Map<String, String> currentSigs = current.getAudioEntrySignatures();
+        for (File file : files) {
+            String relKey = relativeKeyOf(rootPath, file);
+            String sig = currentSigs.get(relKey);
+            if (sig != null) {
+                admittedSignatures.put(relKey, sig);
+            }
+        }
+    }
+
+    private static List<File> filterUnadmittedFiles(File albumRoot,
+                                                    List<File> currentFiles,
+                                                    FileSystemUtils.FolderAudioSnapshot current,
+                                                    Map<String, String> admittedSignatures) {
+        if (currentFiles == null || currentFiles.isEmpty()) {
+            return Collections.emptyList();
+        }
+        if (admittedSignatures.isEmpty()) {
+            return new ArrayList<>(currentFiles);
+        }
+        Path rootPath = albumRoot.toPath().toAbsolutePath().normalize();
+        Map<String, String> currentSigs = current.getAudioEntrySignatures();
+        List<File> out = new ArrayList<>();
+        for (File file : currentFiles) {
+            String relKey = relativeKeyOf(rootPath, file);
+            String sig = currentSigs.get(relKey);
+            if (sig != null && sig.equals(admittedSignatures.get(relKey))) {
+                continue;
+            }
+            out.add(file);
+        }
+        return out;
+    }
+
+    private void enqueueVerifiedFiles(File albumRoot,
+                                      List<File> verifiedFiles,
+                                      FileSystemUtils.FolderAudioSnapshot verifiedSnapshot) {
+        if (!running || closed || albumRoot == null || !albumRoot.isDirectory()
+            || verifiedFiles == null || verifiedFiles.isEmpty()) {
+            return;
+        }
+        Path rootPath = albumRoot.toPath().toAbsolutePath().normalize();
+        List<File> ready = new ArrayList<>();
+        boolean mutatedAfterCapture = false;
+        for (File file : verifiedFiles) {
+            if (!file.isFile()) {
+                continue;
+            }
+            long len = file.length();
+            long mod = file.lastModified();
+            if (len <= 0L) {
+                mutatedAfterCapture = true;
+                continue;
+            }
+            String relKey = relativeKeyOf(rootPath, file);
+            if (verifiedSnapshot != null && !verifiedSnapshot.matchesAudioEntry(relKey, len, mod)) {
+                mutatedAfterCapture = true;
+                continue;
+            }
+            if (processedLogger != null && processedLogger.isFileProcessed(file)) {
+                continue;
+            }
+            if (shouldSkipForReview(file)) {
+                return;
+            }
+            ready.add(file);
+        }
+        if (!ready.isEmpty()) {
+            AudioFileOrdering.sort(ready);
+            for (File file : ready) {
+                String key = file.toPath().toAbsolutePath().normalize().toString();
+                if (activeQueuedPaths.add(key)) {
+                    enqueueDeduped(file, key);
+                }
+            }
+        }
+        if (mutatedAfterCapture) {
+            scheduleFolderStabilityCheck(albumRoot);
+        }
+    }
+
+    private static final class PendingFolderState {
+        final File albumRoot;
+        long firstSeenNanos;
+        long lastEventNanos;
+        long lastSnapshotChangedNanos;
+        long eventGeneration;
+        long pollToken;
+        boolean tempDeferred;
+        boolean tempWaitWarned;
+        FileSystemUtils.FolderAudioSnapshot lastPolledSnapshot;
+        final Map<String, String> admittedAudioSignatures = new HashMap<>();
+
+        PendingFolderState(File albumRoot, long nowNanos) {
+            this.albumRoot = albumRoot;
+            this.firstSeenNanos = nowNanos;
+            this.lastEventNanos = nowNanos;
+            this.lastSnapshotChangedNanos = nowNanos;
+            this.eventGeneration = 1L;
+            this.pollToken = 1L;
         }
     }
 
@@ -648,7 +1200,8 @@ public class FileMonitorService {
                 WatchKey key = dir.register(
                     watchService,
                     StandardWatchEventKinds.ENTRY_CREATE,
-                    StandardWatchEventKinds.ENTRY_MODIFY
+                    StandardWatchEventKinds.ENTRY_MODIFY,
+                    StandardWatchEventKinds.ENTRY_DELETE
                 );
                 watchKeys.put(key, dir);
                 log.debug("已注册监控目录: {}", dir);
@@ -685,7 +1238,8 @@ public class FileMonitorService {
             int totalQueued = 0;
             int reviewFiles = 0;
             Set<String> reviewAlbums = new HashSet<>();
-            FileSystemUtils fileSystemUtils = new FileSystemUtils(config);
+            int stabilitySec = Math.max(0, config.getFolderStabilitySeconds());
+            long stabilityWindowMs = stabilitySec * 1000L;
             
             // 按文件夹逐个处理
             for (Map.Entry<String, List<Path>> entry : filesByFolder.entrySet()) {
@@ -723,6 +1277,32 @@ public class FileMonitorService {
                         log.debug("Cannot resolve skipped album for scan statistics: {}", folderPath, e);
                     }
                     continue;
+                }
+
+                // 专辑目录若正处于目录级静默追踪中，或疑似仍在拷入（存在临时文件、0 字节文件或最近写入在静默窗口内），
+                // 转交目录级静默检测而非抢跑入队；已静默超过窗口且未在追踪中的老目录保持零等待直接入队。
+                if (!isMonitorRootDir && stabilityWindowMs > 0) {
+                    File albumRoot = fileSystemUtils.getAlbumRootDirectory(unprocessedFiles.get(0).toFile());
+                    if (albumRoot != null && albumRoot.isDirectory()) {
+                        String albumRootKey = albumRoot.toPath().toAbsolutePath().normalize().toString();
+                        if (pendingStableFolders.containsKey(albumRootKey)) {
+                            log.info("扫描发现仍在目录级静默追踪中的专辑目录，继续等待稳定: {}",
+                                albumRoot.getName());
+                            scheduleFolderStabilityCheck(albumRoot);
+                            continue;
+                        }
+                        FileSystemUtils.FolderAudioSnapshot snapshot =
+                            fileSystemUtils.captureFolderAudioSnapshot(albumRoot, false);
+                        long ageMs = snapshot.getLatestAudioModifiedMs() > 0
+                            ? (System.currentTimeMillis() - snapshot.getLatestAudioModifiedMs())
+                            : Long.MAX_VALUE;
+                        if (snapshot.hasTempFiles() || snapshot.hasZeroByteAudio() || ageMs < stabilityWindowMs) {
+                            log.info("扫描发现最近写入的专辑目录，转入 {} 秒目录级静默等待: {}",
+                                stabilitySec, albumRoot.getName());
+                            scheduleFolderStabilityCheck(albumRoot);
+                            continue;
+                        }
+                    }
                 }
 
                 log.info(I18nUtil.getMessage("monitor.folder.status"),
@@ -1050,6 +1630,27 @@ public class FileMonitorService {
         return processedFiles.size();
     }
     
+    /**
+     * 清理指定文件路径在监控服务中的事件防抖记录，确保删除处理记录后短时间内重扫或重新触发事件不被 5 秒防抖吞掉。
+     */
+    public void clearDebounceForPaths(Collection<String> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return;
+        }
+        for (String raw : paths) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            processedFiles.remove(raw);
+            try {
+                Path p = Paths.get(raw);
+                processedFiles.remove(p.toAbsolutePath().normalize().toString());
+                processedFiles.remove(p.toFile().getCanonicalPath());
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     /**
      * 清理过期的处理记录
      */

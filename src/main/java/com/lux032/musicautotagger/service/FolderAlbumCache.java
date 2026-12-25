@@ -34,6 +34,10 @@ public class FolderAlbumCache {
     // 新增：文件夹路径 -> 时长序列
     private final Map<String, List<Integer>> folderDurationSequences = new ConcurrentHashMap<>();
 
+    // 文件夹路径 -> 最近同步的目录音频文件快照（用于检测目录文件变化并自动失效旧缓存）
+    private final Map<String, com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot> folderSnapshots =
+        new ConcurrentHashMap<>();
+
     // 新增：被判定为「专辑无法确定」的文件夹（大概率是 MusicBrainz 尚未收录的专辑 / 自制精选集）
     private final Set<String> unresolvedFolders = ConcurrentHashMap.newKeySet();
     /**
@@ -1769,21 +1773,196 @@ public class FolderAlbumCache {
     }
     
     /**
-     * 清除文件夹缓存（用于测试或手动重置）
+     * 清除文件夹缓存（用于测试、删除处理记录或手动重置）。
+     * 按固定锁序 folderLock -> folderAlbumCache 执行，确保与处理线程并发时状态原子一致。
      */
     public void clearFolderCache(String folderPath) {
-        folderAlbumCache.remove(folderPath);
-        folderSampleCollectors.remove(folderPath);
-        folderDurationSequences.remove(folderPath);
-        unresolvedFolders.remove(folderPath);
-        failureHandoffFolders.remove(folderPath);
-        cacheTrackCountMismatches.remove(folderPath);
-        folderCandidates.remove(folderPath);
-        folderDiagnoses.remove(folderPath);
-        folderMissingTracks.remove(folderPath);
-        missingCoverFolders.remove(folderPath);
-        stateStore.removeTracking(folderPath);
+        if (folderPath == null || folderPath.isEmpty()) {
+            return;
+        }
+        List<PendingFile> removedPending = null;
+        synchronized (folderLock(folderPath)) {
+            synchronized (folderAlbumCache) {
+                folderAlbumCache.remove(folderPath);
+                folderSampleCollectors.remove(folderPath);
+                folderDurationSequences.remove(folderPath);
+                folderSnapshots.remove(folderPath);
+                unresolvedFolders.remove(folderPath);
+                failureHandoffFolders.remove(folderPath);
+                cacheTrackCountMismatches.remove(folderPath);
+                folderCandidates.remove(folderPath);
+                folderDiagnoses.remove(folderPath);
+                folderMissingTracks.remove(folderPath);
+                missingCoverFolders.remove(folderPath);
+                List<PendingFile> pending = folderPendingFiles.remove(folderPath);
+                if (pending != null && !pending.isEmpty()) {
+                    synchronized (pending) {
+                        removedPending = new ArrayList<>(pending);
+                    }
+                }
+                stateStore.removeTracking(folderPath);
+            }
+        }
+        if (removedPending != null) {
+            for (PendingFile pf : removedPending) {
+                cleanupPendingTempFile(pf);
+            }
+        }
         log.info("已清除文件夹专辑缓存: {}", folderPath);
+    }
+
+    /**
+     * 将文件夹级内存缓存与当前目录的轻量音频快照同步。
+     * 一旦目录内音频集合、.cue 或临时文件状态发生变化（例如拷贝过程中从 3 首增至 10 首）：
+     * - 立即失效旧的时长序列、unresolved、missingTracks、诊断、候选快照、曲目数不匹配计数与非人工自动锁定；
+     * - 人工确认锁定（MANUAL_CONFIRMED）保持不动；
+     * - 对已入队的 pendingFiles 做严格对账：仅保留相对路径、大小与修改时间完全未变的条目，失效并清理被删除或被覆写条目的转码临时文件；
+     * - 样本收集器在无剩余 pending 时直接清空，否则仅保留仍未变化的音频对应样本并刷新总数与完成态。
+     *
+     * @return true 表示检测到快照变化并已触发自动失效
+     */
+    public boolean syncFolderSnapshot(String folderPath,
+                                      com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot currentSnapshot) {
+        if (folderPath == null || folderPath.isEmpty() || currentSnapshot == null) {
+            return false;
+        }
+        stateStore.touch(folderPath);
+        List<PendingFile> invalidatedPending = new ArrayList<>();
+        boolean changed;
+        synchronized (folderLock(folderPath)) {
+            synchronized (folderAlbumCache) {
+                com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot previous =
+                    folderSnapshots.get(folderPath);
+                if (previous == null) {
+                    folderSnapshots.put(folderPath, currentSnapshot);
+                    // 兼容先调用 cacheFolderDurationSequence 再同步快照的边界路径：若数量已不一致则失效旧时长
+                    List<Integer> existingDurations = folderDurationSequences.get(folderPath);
+                    if (existingDurations != null && currentSnapshot.getAudioFileCount() > 0
+                        && existingDurations.size() != currentSnapshot.getAudioFileCount()) {
+                        folderDurationSequences.remove(folderPath);
+                    }
+                    return false;
+                }
+                if (previous.equals(currentSnapshot)) {
+                    return false;
+                }
+
+                changed = true;
+                log.info("检测到专辑目录音频快照变化（{} -> {} 首），自动失效旧快照缓存: {}",
+                    previous.getAudioFileCount(), currentSnapshot.getAudioFileCount(), folderPath);
+                folderSnapshots.put(folderPath, currentSnapshot);
+                folderDurationSequences.remove(folderPath);
+                unresolvedFolders.remove(folderPath);
+                folderMissingTracks.remove(folderPath);
+                folderDiagnoses.remove(folderPath);
+                folderCandidates.remove(folderPath);
+                cacheTrackCountMismatches.remove(folderPath);
+                missingCoverFolders.remove(folderPath);
+
+                CachedAlbumInfo existingLock = folderAlbumCache.get(folderPath);
+                if (existingLock != null) {
+                    boolean manual = existingLock.getSource() != null && existingLock.getSource().isManual();
+                    if (manual) {
+                        log.info("目录音频快照变化但保留人工确认专辑锁定: {} ({})",
+                            existingLock.getAlbumTitle(), folderPath);
+                    } else {
+                        folderAlbumCache.remove(folderPath, existingLock);
+                        log.info("目录音频快照变化，已失效基于旧快照的自动专辑锁定: {} (来源: {})",
+                            existingLock.getAlbumTitle(), existingLock.getSource());
+                    }
+                }
+
+                // 严格对账 pendingFiles：移除已消失或大小/修改时间已变化的过时待处理条目
+                reconcilePendingFilesLocked(folderPath, currentSnapshot, invalidatedPending);
+
+                // 计算相对旧快照完全未变化的音频键集合，用于精确过滤样本收集器
+                Set<String> unchangedKeys = new LinkedHashSet<>();
+                Map<String, String> prevSigs = previous.getAudioEntrySignatures();
+                for (Map.Entry<String, String> entry : currentSnapshot.getAudioEntrySignatures().entrySet()) {
+                    String prevSig = prevSigs.get(entry.getKey());
+                    if (prevSig != null && prevSig.equals(entry.getValue())) {
+                        unchangedKeys.add(entry.getKey());
+                    }
+                }
+
+                AlbumSampleCollector collector = folderSampleCollectors.get(folderPath);
+                if (collector != null) {
+                    if (!hasPendingFiles(folderPath)) {
+                        folderSampleCollectors.remove(folderPath);
+                    } else {
+                        int remaining = collector.retainMatchingSamples(
+                            unchangedKeys,
+                            Math.max(1, currentSnapshot.getAudioFileCount()));
+                        if (remaining == 0) {
+                            folderSampleCollectors.remove(folderPath);
+                        }
+                    }
+                }
+            }
+        }
+        for (PendingFile pf : invalidatedPending) {
+            cleanupPendingTempFile(pf);
+        }
+        return changed;
+    }
+
+    private void reconcilePendingFilesLocked(
+            String folderPath,
+            com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot currentSnapshot,
+            List<PendingFile> invalidatedOut) {
+        List<PendingFile> pending = folderPendingFiles.get(folderPath);
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        java.nio.file.Path rootPath = new File(folderPath).toPath().toAbsolutePath().normalize();
+        synchronized (pending) {
+            Iterator<PendingFile> it = pending.iterator();
+            while (it.hasNext()) {
+                PendingFile pf = it.next();
+                File audio = pf.getAudioFile();
+                if (audio == null) {
+                    it.remove();
+                    invalidatedOut.add(pf);
+                    continue;
+                }
+                String relKey;
+                try {
+                    relKey = rootPath.relativize(audio.toPath().toAbsolutePath().normalize())
+                        .toString().replace('\\', '/');
+                } catch (IllegalArgumentException e) {
+                    relKey = audio.getAbsolutePath().replace('\\', '/');
+                }
+                if (!currentSnapshot.matchesAudioEntry(relKey, pf.getSourceLength(), pf.getSourceLastModified())) {
+                    it.remove();
+                    invalidatedOut.add(pf);
+                }
+            }
+            if (pending.isEmpty()) {
+                folderPendingFiles.remove(folderPath, pending);
+            }
+        }
+        if (!invalidatedOut.isEmpty()) {
+            log.info("目录快照变化，已移除 {} 个已消失或被修改的过期待处理文件: {}",
+                invalidatedOut.size(), folderPath);
+        }
+    }
+
+    private static void cleanupPendingTempFile(PendingFile pending) {
+        if (pending == null || pending.getProcessingTempDir() == null) {
+            return;
+        }
+        try {
+            if (pending.getProcessingFile() != null) {
+                java.nio.file.Files.deleteIfExists(pending.getProcessingFile().toPath());
+            }
+        } catch (java.io.IOException e) {
+            log.debug("清理过期待处理临时音频失败: {} - {}", pending.getProcessingFile(), e.getMessage());
+        }
+        try {
+            java.nio.file.Files.deleteIfExists(pending.getProcessingTempDir());
+        } catch (java.io.IOException e) {
+            log.debug("清理过期待处理临时目录失败: {} - {}", pending.getProcessingTempDir(), e.getMessage());
+        }
     }
 
     /**
@@ -1831,7 +2010,7 @@ public class FolderAlbumCache {
      * 样本收集器
      */
     private static class AlbumSampleCollector {
-        private final int totalMusicFiles;
+        private int totalMusicFiles;
         private final Map<String, AlbumIdentificationInfo> samples = new LinkedHashMap<>();
         private boolean completed = false; // 标记是否已完成分析
         
@@ -1839,20 +2018,38 @@ public class FolderAlbumCache {
             this.totalMusicFiles = totalMusicFiles;
         }
         
-        public void addSample(String fileName, AlbumIdentificationInfo albumInfo) {
+        public synchronized void addSample(String fileName, AlbumIdentificationInfo albumInfo) {
             samples.put(fileName, albumInfo);
         }
         
-        public Map<String, AlbumIdentificationInfo> getSamples() {
-            return samples;
+        public synchronized Map<String, AlbumIdentificationInfo> getSamples() {
+            return new LinkedHashMap<>(samples);
         }
         
-        public boolean isComplete() {
+        public synchronized boolean isComplete() {
             return completed || samples.size() >= SAMPLE_SIZE || samples.size() >= totalMusicFiles;
         }
         
-        public void markComplete() {
+        public synchronized void markComplete() {
             this.completed = true;
+        }
+
+        /** 目录快照变化时保留仍存在于新快照中的样本，更新文件总数并重置完成态以便按新总数重评。 */
+        public synchronized int retainMatchingSamples(Set<String> validRelativeKeys, int newTotalMusicFiles) {
+            this.totalMusicFiles = newTotalMusicFiles;
+            this.completed = false;
+            if (validRelativeKeys == null || validRelativeKeys.isEmpty()) {
+                samples.clear();
+                return 0;
+            }
+            Set<String> validFileNames = new HashSet<>(validRelativeKeys.size());
+            for (String rel : validRelativeKeys) {
+                int slash = rel.lastIndexOf('/');
+                validFileNames.add(slash >= 0 ? rel.substring(slash + 1) : rel);
+            }
+            samples.keySet().removeIf(k -> k == null
+                || (!validRelativeKeys.contains(k) && !validFileNames.contains(k)));
+            return samples.size();
         }
     }
     
@@ -2180,6 +2377,8 @@ public class FolderAlbumCache {
         private Object metadata; // MusicBrainzClient.MusicMetadata
         private final byte[] coverArtData;
         private final long addTime;
+        private final long sourceLength;
+        private final long sourceLastModified;
         /** 记录入队时是否处于手动操作静默上下文，避免手动重新识别曲目混入自动批处理通知。 */
         private final boolean telegramSuppressed;
         
@@ -2191,6 +2390,8 @@ public class FolderAlbumCache {
             this.metadata = metadata;
             this.coverArtData = coverArtData;
             this.addTime = System.currentTimeMillis();
+            this.sourceLength = audioFile != null ? audioFile.length() : -1L;
+            this.sourceLastModified = audioFile != null ? audioFile.lastModified() : -1L;
             this.telegramSuppressed = TelegramNotificationService.isSuppressed();
         }
     }

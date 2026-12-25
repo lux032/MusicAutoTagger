@@ -454,4 +454,204 @@ class FileMonitorServiceConsumerTest {
         assertEquals(1, checks.get()); assertEquals(0, calls.get());
         assertEquals(0, monitor.getQueueSize()); assertFalse(logger.isFileProcessed(pending));
     }
+
+    @Test void folderStabilityDebounceWaitsUntilTrickleCopyFinishesEvenWithOldMtimes() throws Exception {
+        MusicConfig cfg = MusicConfig.getInstance();
+        int prevStability = cfg.getFolderStabilitySeconds();
+        cfg.setFolderStabilitySeconds(2);
+        try {
+            monitor.stop();
+            monitor = new FileMonitorService(cfg, logger);
+            List<String> processedOrder = new CopyOnWriteArrayList<>();
+            CountDownLatch allDone = new CountDownLatch(6);
+            AtomicInteger processedDuringCopy = new AtomicInteger();
+            java.util.concurrent.atomic.AtomicBoolean copyFinished = new java.util.concurrent.atomic.AtomicBoolean(false);
+            monitor.setFileReadyCallbackWithResult(f -> {
+                if (!copyFinished.get()) {
+                    processedDuringCopy.incrementAndGet();
+                }
+                processedOrder.add(f.getName());
+                allDone.countDown();
+                return ProcessResult.SUCCESS;
+            });
+            monitor.start();
+
+            // 模拟 cp -p / rsync -a 保留数年前 mtime 的分批拷入（每隔 600ms 拷入 2 首，持续 1.2s）
+            java.nio.file.attribute.FileTime oldTime =
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(365));
+            Path album = Files.createDirectories(root.resolve("TrickleAlbum"));
+            for (int batch = 0; batch < 3; batch++) {
+                int a = batch * 2 + 1;
+                int b = batch * 2 + 2;
+                Path fa = Files.writeString(album.resolve(String.format("%02d.flac", a)), "audio-" + a);
+                Path fb = Files.writeString(album.resolve(String.format("%02d.flac", b)), "audio-" + b);
+                Files.setLastModifiedTime(fa, oldTime);
+                Files.setLastModifiedTime(fb, oldTime);
+                if (batch < 2) {
+                    Thread.sleep(600);
+                }
+            }
+            // 在拷入结束瞬间检查：目录静默窗口（2s）未满，绝不应有任何曲目提前被处理
+            assertEquals(0, processedDuringCopy.get(), "分批拷入中途不得提前抢跑处理前几首");
+            copyFinished.set(true);
+
+            // 静默 2s 后一次性按序入队（6 首 * 2s 间隔 + 2s 静默 ≈ 13s）
+            assertTrue(allDone.await(20, TimeUnit.SECONDS), "目录静默稳定后全部 6 首应依次处理完成，实际: " + processedOrder);
+            assertEquals(List.of("01.flac", "02.flac", "03.flac", "04.flac", "05.flac", "06.flac"), processedOrder);
+        } finally {
+            cfg.setFolderStabilitySeconds(prevStability);
+        }
+    }
+
+    @Test void looseRootFileAndIdleStartupFolderAreNotDelayedByFolderStabilityWindow() throws Exception {
+        MusicConfig cfg = MusicConfig.getInstance();
+        int prevStability = cfg.getFolderStabilitySeconds();
+        cfg.setFolderStabilitySeconds(15);
+        try {
+            monitor.stop();
+            // 预先放一个 5 分钟前就已落盘的老专辑目录
+            Path oldAlbum = Files.createDirectories(root.resolve("AlreadyIdleAlbum"));
+            Path oldTrack = Files.writeString(oldAlbum.resolve("01.flac"), "old-audio");
+            Files.setLastModifiedTime(oldTrack,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)));
+
+            monitor = new FileMonitorService(cfg, logger);
+            CountDownLatch oldReady = new CountDownLatch(1);
+            CountDownLatch looseReady = new CountDownLatch(1);
+            monitor.setFileReadyCallbackWithResult(f -> {
+                if ("01.flac".equals(f.getName())) oldReady.countDown();
+                if ("single-loose.flac".equals(f.getName())) looseReady.countDown();
+                return ProcessResult.SUCCESS;
+            });
+            monitor.start();
+
+            // 已静默老目录在启动扫描时零等待直接入队（远小于 15s）
+            assertTrue(oldReady.await(4, TimeUnit.SECONDS), "已静默老目录不应等待 15s 文件夹静默窗口");
+
+            // 监控根部新落盘的单曲散文件也不受 15s 专辑目录静默窗口拖慢
+            Files.writeString(root.resolve("single-loose.flac"), "loose-audio");
+            assertTrue(looseReady.await(6, TimeUnit.SECONDS), "监控根部散落单曲不应受 15s 目录静默窗口拖慢");
+        } finally {
+            cfg.setFolderStabilitySeconds(prevStability);
+        }
+    }
+
+    @Test void activeStabilityTrackingIsHonoredAcrossPauseAndResumeEvenWithOldMtimes() throws Exception {
+        MusicConfig cfg = MusicConfig.getInstance();
+        int prevStability = cfg.getFolderStabilitySeconds();
+        cfg.setFolderStabilitySeconds(2);
+        try {
+            monitor.stop();
+            monitor = new FileMonitorService(cfg, logger);
+            monitor.setFolderStabilityTimingsForTesting(100L, 10_000L);
+            CountDownLatch processed = new CountDownLatch(1);
+            AtomicInteger earlyHits = new AtomicInteger();
+            java.util.concurrent.atomic.AtomicBoolean resumed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            monitor.setFileReadyCallbackWithResult(f -> {
+                if (!resumed.get()) {
+                    earlyHits.incrementAndGet();
+                }
+                processed.countDown();
+                return ProcessResult.SUCCESS;
+            });
+            monitor.start();
+
+            Path album = Files.createDirectories(root.resolve("ResumeTrackedAlbum"));
+            Path track = Files.writeString(album.resolve("01.flac"), "old-mtime-copy");
+            Files.setLastModifiedTime(track,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(365)));
+
+            // 等待 watcher 登记 pendingStableFolders
+            Map<?, ?> tracked = (Map<?, ?>) privateField("pendingStableFolders");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (tracked.isEmpty() && System.nanoTime() < deadline) Thread.sleep(20);
+            assertFalse(tracked.isEmpty(), "新拷入目录应处于 pendingStableFolders 追踪态");
+
+            // 暂停并立即恢复：resume() 的 scanExistingFiles 看到历史 mtime 时也不得绕过活跃静默窗口提前入队
+            monitor.pause();
+            monitor.resume();
+            assertFalse(processed.await(600, TimeUnit.MILLISECONDS),
+                "处于静默追踪中的目录在 resume 补扫时不得因旧 mtime 绕过静默窗口直接入队");
+            assertEquals(0, earlyHits.get());
+            resumed.set(true);
+
+            assertTrue(processed.await(5, TimeUnit.SECONDS), "静默窗口结束后文件应被正常入队处理");
+        } finally {
+            cfg.setFolderStabilitySeconds(prevStability);
+        }
+    }
+
+    @Test void stabilityTimeoutAdmitsOnlyStableFilesAndDefersActivelyGrowingFile() throws Exception {
+        MusicConfig cfg = MusicConfig.getInstance();
+        int prevStability = cfg.getFolderStabilitySeconds();
+        cfg.setFolderStabilitySeconds(3);
+        try {
+            monitor.stop();
+            monitor = new FileMonitorService(cfg, logger);
+            monitor.setFolderStabilityTimingsForTesting(120L, 450L);
+            List<String> processedNames = new CopyOnWriteArrayList<>();
+            CountDownLatch stableReady = new CountDownLatch(1);
+            CountDownLatch growingReady = new CountDownLatch(1);
+            monitor.setFileReadyCallbackWithResult(f -> {
+                processedNames.add(f.getName());
+                if ("01-stable.flac".equals(f.getName())) stableReady.countDown();
+                if ("02-growing.flac".equals(f.getName())) growingReady.countDown();
+                return ProcessResult.SUCCESS;
+            });
+            monitor.start();
+
+            Path album = Files.createDirectories(root.resolve("TimeoutGrowingAlbum"));
+            Files.writeString(album.resolve("01-stable.flac"), "stable-content");
+            Path growing = Files.writeString(album.resolve("02-growing.flac"), "chunk-0");
+
+            // 持续增长 02-growing.flac 超过 maxWait（450ms）
+            for (int i = 1; i <= 10; i++) {
+                Thread.sleep(90);
+                Files.writeString(growing, "chunk-" + i, java.nio.file.StandardOpenOption.APPEND);
+            }
+            // 超时已触发：稳定文件 01-stable.flac 应已放行，而仍在增长的 02-growing.flac 绝不得提前放行
+            assertTrue(stableReady.await(2, TimeUnit.SECONDS), "超时策略应放行连续轮询稳定的 01-stable.flac");
+            assertFalse(processedNames.contains("02-growing.flac"),
+                "仍在持续写入增长的 02-growing.flac 在超时时绝不得作为半截文件提前放行，实际: " + processedNames);
+
+            // 停止写入后，02-growing.flac 应在稳定窗口结束后放行，且 01-stable.flac 不得重复入队
+            assertTrue(growingReady.await(8, TimeUnit.SECONDS), "停止写入后 02-growing.flac 应稳定入队");
+            assertEquals(1, processedNames.stream().filter("01-stable.flac"::equals).count(),
+                "已放行的稳定文件不得在后续稳定放行时重复入队");
+        } finally {
+            cfg.setFolderStabilitySeconds(prevStability);
+        }
+    }
+
+    @Test void deletingTimedOutTempFileResumesFolderAdmissionAutomatically() throws Exception {
+        MusicConfig cfg = MusicConfig.getInstance();
+        int prevStability = cfg.getFolderStabilitySeconds();
+        cfg.setFolderStabilitySeconds(1);
+        try {
+            monitor.stop();
+            monitor = new FileMonitorService(cfg, logger);
+            monitor.setFolderStabilityTimingsForTesting(100L, 350L);
+            CountDownLatch ready = new CountDownLatch(1);
+            monitor.setFileReadyCallbackWithResult(f -> {
+                if ("01.flac".equals(f.getName())) ready.countDown();
+                return ProcessResult.SUCCESS;
+            });
+            monitor.start();
+
+            Path album = Files.createDirectories(root.resolve("TempDeferredAlbum"));
+            Files.writeString(album.resolve("01.flac"), "audio-ready");
+            Path partFile = Files.writeString(album.resolve("cover.jpg.part"), "downloading");
+
+            // 等待超过 maxWait（350ms）：有 .part 临时文件时绝不放行，且追踪状态必须保留（不得静默移除）
+            assertFalse(ready.await(700, TimeUnit.MILLISECONDS), "临时文件存在期间不得放行音频");
+            Map<?, ?> tracked = (Map<?, ?>) privateField("pendingStableFolders");
+            assertFalse(tracked.isEmpty(), "临时文件超时后应保留低频等待状态而非静默丢弃");
+
+            // 删除 .part 文件（不再产生任何新的音频事件）：应自动唤醒并放行 01.flac
+            Files.delete(partFile);
+            assertTrue(ready.await(5, TimeUnit.SECONDS), "临时文件移除后无需新音频事件也应自动放行等待中的音频");
+        } finally {
+            cfg.setFolderStabilitySeconds(prevStability);
+        }
+    }
 }

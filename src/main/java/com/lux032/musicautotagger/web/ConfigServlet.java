@@ -94,6 +94,7 @@ public class ConfigServlet extends HttpServlet {
             Map.entry("monitorDirectory", "monitor.directory"),
             Map.entry("outputDirectory", "monitor.outputDirectory"),
             Map.entry("scanIntervalSeconds", "monitor.scanInterval"),
+            Map.entry("folderStabilitySeconds", "monitor.folderStabilitySeconds"),
             Map.entry("musicBrainzApiUrl", "musicbrainz.apiUrl"),
             Map.entry("coverArtApiUrl", "musicbrainz.coverArtApiUrl"),
             Map.entry("userAgent", "musicbrainz.userAgent"),
@@ -393,6 +394,7 @@ public class ConfigServlet extends HttpServlet {
         handleString(safeBody, updates, propertyUpdates, "monitorDirectory", true);
         handleString(safeBody, updates, propertyUpdates, "outputDirectory", true);
         handleInteger(safeBody, updates, propertyUpdates, "scanIntervalSeconds");
+        handleIntegerInRange(safeBody, updates, propertyUpdates, "folderStabilitySeconds", 0, 300);
         handleString(safeBody, updates, propertyUpdates, "musicBrainzApiUrl", false);
         handleString(safeBody, updates, propertyUpdates, "coverArtApiUrl", false);
         handleString(safeBody, updates, propertyUpdates, "userAgent", false);
@@ -557,6 +559,7 @@ public class ConfigServlet extends HttpServlet {
         data.put("monitorDirectory", config.getMonitorDirectory());
         data.put("outputDirectory", config.getOutputDirectory());
         data.put("scanIntervalSeconds", config.getScanIntervalSeconds());
+        data.put("folderStabilitySeconds", config.getFolderStabilitySeconds());
         data.put("musicBrainzApiUrl", config.getMusicBrainzApiUrl());
         data.put("coverArtApiUrl", config.getCoverArtApiUrl());
         data.put("userAgent", config.getUserAgent());
@@ -828,6 +831,9 @@ public class ConfigServlet extends HttpServlet {
         }
         if (updates.containsKey("scanIntervalSeconds")) {
             config.setScanIntervalSeconds((Integer) updates.get("scanIntervalSeconds"));
+        }
+        if (updates.containsKey("folderStabilitySeconds")) {
+            config.setFolderStabilitySeconds((Integer) updates.get("folderStabilitySeconds"));
         }
         if (updates.containsKey("musicBrainzApiUrl")) {
             config.setMusicBrainzApiUrl((String) updates.get("musicBrainzApiUrl"));

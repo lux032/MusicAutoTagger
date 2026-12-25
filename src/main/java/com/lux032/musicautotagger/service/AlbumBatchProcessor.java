@@ -1482,22 +1482,27 @@ public class AlbumBatchProcessor {
         }
     }
 
-    /** 丢弃文件夹的待处理文件（整个文件夹已被失败管线接管时使用），并清理转码临时文件 */
+    /** 丢弃文件夹的待处理文件（整个文件夹已被失败管线接管或缓存重置时使用），并清理转码临时文件 */
     public void discardPendingFiles(String folderPath) {
-        List<FolderAlbumCache.PendingFile> pending = folderAlbumCache.getPendingFiles(folderPath);
-        if (pending == null || pending.isEmpty()) {
+        if (folderPath == null || folderPath.isBlank()) {
             return;
         }
         List<FolderAlbumCache.PendingFile> snapshot;
-        synchronized (pending) {
-            snapshot = new ArrayList<>(pending);
+        synchronized (folderAlbumCache.folderLock(folderPath)) {
+            List<FolderAlbumCache.PendingFile> pending = folderAlbumCache.getPendingFiles(folderPath);
+            if (pending == null || pending.isEmpty()) {
+                return;
+            }
+            synchronized (pending) {
+                snapshot = new ArrayList<>(pending);
+            }
+            folderAlbumCache.clearPendingFiles(folderPath);
         }
-        log.warn("文件夹已交给失败管线，丢弃 {} 个待处理文件以避免重复处理: {}",
+        log.warn("文件夹已交给失败管线或缓存重置，丢弃 {} 个待处理文件以避免重复处理: {}",
             snapshot.size(), new File(folderPath).getName());
         for (FolderAlbumCache.PendingFile p : snapshot) {
             cleanupPendingTemp(p);
         }
-        folderAlbumCache.clearPendingFiles(folderPath);
     }
 
     private void cleanupPendingTemp(FolderAlbumCache.PendingFile pending) {

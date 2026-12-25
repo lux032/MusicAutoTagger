@@ -37,6 +37,7 @@ public final class ConfigFieldSpec {
         register(map, "monitor.directory", "", false, true, null, null);
         register(map, "monitor.outputDirectory", "", false, true, null, null);
         register(map, "monitor.scanInterval", "30", false, true, 1.0, 86400.0);
+        register(map, "monitor.folderStabilitySeconds", "5", false, false, 0.0, 300.0);
         register(map, "file.maxRetries", "3", false, false, 0.0, 20.0);
         register(map, "cover.preferAnimeEdition", "false", false, false, null, null);
         register(map, "cover.animeEditionMaxCandidates", "5", false, false, 1.0, 20.0);

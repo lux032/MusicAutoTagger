@@ -3228,10 +3228,27 @@ public class RecoveryService implements AutoCloseable {
             }
 
             List<Path> replacedTargetPaths = collectReplacedTargetPaths(audioFiles);
-            // 失败处置会把文件记为 processed。人工重试必须先撤销这些路径的旧记录，
-            // 否则处理器会在入口处直接返回“已处理”。
+            // 失败处置会把文件记为 processed。人工重试必须先撤销这些路径的旧记录并清理该隔离目录的内存缓存，
+            // 否则处理器会在入口处直接返回“已处理”，或命中上次重试残留的 failureHandoff / unresolved / 时长缓存。
+            Set<String> recoveryCacheFolders = new LinkedHashSet<>();
+            if (processingTarget.isDirectory()) {
+                recoveryCacheFolders.add(processingTarget.getAbsolutePath());
+            } else if (processingTarget.getParentFile() != null) {
+                recoveryCacheFolders.add(processingTarget.getParentFile().getAbsolutePath());
+            }
             for (File audioFile : audioFiles) {
                 processedLogger.removeProcessedRecord(audioFile);
+                if (audioFile.getParentFile() != null) {
+                    recoveryCacheFolders.add(audioFile.getParentFile().getAbsolutePath());
+                }
+            }
+            for (String cacheFolder : recoveryCacheFolders) {
+                if (processor != null) {
+                    processor.clearAllFolderCaches(cacheFolder);
+                } else {
+                    if (folderAlbumCache != null) folderAlbumCache.clearFolderCache(cacheFolder);
+                    if (fileSystemUtils != null) fileSystemUtils.invalidateInspection(cacheFolder);
+                }
             }
 
             int succeeded = 0;

@@ -5,6 +5,12 @@ import com.lux032.musicautotagger.config.MusicConfig;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
@@ -25,6 +31,13 @@ public class FileSystemUtils {
 
     private static final Pattern LEADING_NUMBER = Pattern.compile("^\\s*(\\d+)");
     private static final Pattern DECLARED_TOTAL = Pattern.compile("/\\s*(\\d+)");
+    private static final Pattern CUE_INDEX_LINE = Pattern.compile(
+        "(?i)^INDEX\\s+(\\d{1,2})\\s+(\\d{1,3}):([0-5]\\d):([0-6]\\d|7[0-4])$");
+    private static final Set<String> VALID_CUE_TRACK_MODES = Set.of(
+        "AUDIO", "CDG", "MODE1/2048", "MODE1/2352", "MODE2/2336", "MODE2/2352", "CDI/2336", "CDI/2352");
+    private static final Set<String> VALID_CUE_FILE_TYPES = Set.of(
+        "WAVE", "MP3", "AIFF", "BINARY", "MOTOROLA", "FLAC");
+    private static final long MAX_CUE_FILE_BYTES = 2L * 1024 * 1024;
     /**
      * 附加音频（bonus / 试听 / DJ mix 等）的命名特征。
      * 只作为 soft 信号：它也会命中合法曲名（如一首叫 Sample 的歌）
@@ -42,11 +55,118 @@ public class FileSystemUtils {
 
     private static final class CachedInspection {
         private final MusicFileCountResult result;
+        private final FolderAudioSnapshot snapshot;
         private final long computedAt;
 
-        CachedInspection(MusicFileCountResult result) {
+        CachedInspection(MusicFileCountResult result, FolderAudioSnapshot snapshot) {
             this.result = result;
+            this.snapshot = snapshot;
             this.computedAt = System.currentTimeMillis();
+        }
+    }
+
+    private static final class SnapshotCapture {
+        final FolderAudioSnapshot snapshot;
+        final List<File> audioFiles;
+        final List<File> cueFiles;
+
+        SnapshotCapture(FolderAudioSnapshot snapshot, List<File> audioFiles, List<File> cueFiles) {
+            this.snapshot = snapshot;
+            this.audioFiles = audioFiles;
+            this.cueFiles = cueFiles;
+        }
+    }
+
+    /** 目录音频快照 + 本次 stat 收集的受限音频文件列表（避免调用方再次扫盘引入竞态）。 */
+    public static final class FolderAudioCapture {
+        private final FolderAudioSnapshot snapshot;
+        private final List<File> audioFiles;
+
+        public FolderAudioCapture(FolderAudioSnapshot snapshot, List<File> audioFiles) {
+            this.snapshot = snapshot;
+            this.audioFiles = Collections.unmodifiableList(new ArrayList<>(audioFiles));
+        }
+
+        public FolderAudioSnapshot getSnapshot() { return snapshot; }
+        public List<File> getAudioFiles() { return audioFiles; }
+    }
+
+    /**
+     * 轻量不可变目录音频快照：仅通过文件系统 stat 构造，不读取音频标签。
+     * 用于巡检缓存失效、监控目录静默稳定检测以及全链路目录缓存的快照强绑定。
+     */
+    public static final class FolderAudioSnapshot {
+        private final String folderPath;
+        private final int audioFileCount;
+        private final List<String> audioEntries;
+        private final Set<String> audioRelativeKeys;
+        private final Map<String, String> audioEntrySignatures;
+        private final List<String> cueEntries;
+        private final boolean hasTempFiles;
+        private final boolean hasZeroByteAudio;
+        private final long latestAudioModifiedMs;
+
+        public FolderAudioSnapshot(String folderPath,
+                                   List<String> audioEntries,
+                                   Set<String> audioRelativeKeys,
+                                   Map<String, String> audioEntrySignatures,
+                                   List<String> cueEntries,
+                                   boolean hasTempFiles,
+                                   boolean hasZeroByteAudio,
+                                   long latestAudioModifiedMs) {
+            this.folderPath = folderPath == null ? "" : folderPath;
+            this.audioEntries = Collections.unmodifiableList(new ArrayList<>(audioEntries));
+            this.audioFileCount = this.audioEntries.size();
+            this.audioRelativeKeys = Collections.unmodifiableSet(new LinkedHashSet<>(audioRelativeKeys));
+            this.audioEntrySignatures = Collections.unmodifiableMap(new LinkedHashMap<>(audioEntrySignatures));
+            this.cueEntries = Collections.unmodifiableList(new ArrayList<>(cueEntries));
+            this.hasTempFiles = hasTempFiles;
+            this.hasZeroByteAudio = hasZeroByteAudio;
+            this.latestAudioModifiedMs = latestAudioModifiedMs;
+        }
+
+        public String getFolderPath() { return folderPath; }
+        public int getAudioFileCount() { return audioFileCount; }
+        public List<String> getAudioEntries() { return audioEntries; }
+        public Set<String> getAudioRelativeKeys() { return audioRelativeKeys; }
+        /** relativeKey -> "size|lastModified" */
+        public Map<String, String> getAudioEntrySignatures() { return audioEntrySignatures; }
+        public List<String> getCueEntries() { return cueEntries; }
+        public boolean hasTempFiles() { return hasTempFiles; }
+        public boolean hasZeroByteAudio() { return hasZeroByteAudio; }
+        public long getLatestAudioModifiedMs() { return latestAudioModifiedMs; }
+
+        /** 判断指定相对路径音频在当前快照中是否仍存在且大小与修改时间未变。 */
+        public boolean matchesAudioEntry(String relativeKey, long length, long lastModified) {
+            if (relativeKey == null) return false;
+            String expected = audioEntrySignatures.get(relativeKey);
+            return expected != null && expected.equals(length + "|" + lastModified);
+        }
+
+        /** 仅比较音频文件集合（不含 .cue 或临时文件）是否一致。 */
+        public boolean hasSameAudioFiles(FolderAudioSnapshot other) {
+            return other != null && audioEntries.equals(other.audioEntries);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof FolderAudioSnapshot that)) return false;
+            return hasTempFiles == that.hasTempFiles
+                && audioEntries.equals(that.audioEntries)
+                && cueEntries.equals(that.cueEntries);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(audioEntries, cueEntries, hasTempFiles);
+        }
+
+        @Override
+        public String toString() {
+            return "FolderAudioSnapshot{count=" + audioFileCount
+                + ", cues=" + cueEntries.size()
+                + ", temp=" + hasTempFiles + "}";
         }
     }
 
@@ -135,29 +255,196 @@ public class FileSystemUtils {
         File scanRoot = explicitAlbumRoot != null ? explicitAlbumRoot
             : (looseFile ? parentDir : getAlbumRootDirectory(audioFile));
 
+        SnapshotCapture capture = captureSnapshotInternal(scanRoot, looseFile);
         String cacheKey = scanRoot.getAbsolutePath();
         CachedInspection cached = inspectionCache.get(cacheKey);
-        if (cached != null && System.currentTimeMillis() - cached.computedAt < INSPECTION_CACHE_TTL_MS) {
+        if (cached != null
+            && System.currentTimeMillis() - cached.computedAt < INSPECTION_CACHE_TTL_MS
+            && Objects.equals(cached.snapshot, capture.snapshot)) {
             return cached.result;
         }
 
-        MusicFileCountResult result = doInspect(scanRoot, looseFile);
-        inspectionCache.put(cacheKey, new CachedInspection(result));
+        MusicFileCountResult result = doInspect(scanRoot, looseFile, capture);
+        inspectionCache.put(cacheKey, new CachedInspection(result, capture.snapshot));
         return result;
     }
 
-    private MusicFileCountResult doInspect(File scanRoot, boolean looseFile) {
+    /** 捕获专辑目录（或散曲根）的轻量音频快照（仅 stat，不读标签）。 */
+    public FolderAudioSnapshot captureFolderAudioSnapshot(File scanRoot, boolean looseFile) {
+        return captureSnapshotInternal(scanRoot, looseFile).snapshot;
+    }
+
+    /** 同时捕获轻量音频快照与受限范围内的音频文件列表。 */
+    public FolderAudioCapture captureFolderAudio(File scanRoot, boolean looseFile) {
+        SnapshotCapture capture = captureSnapshotInternal(scanRoot, looseFile);
+        return new FolderAudioCapture(capture.snapshot, capture.audioFiles);
+    }
+
+    private SnapshotCapture captureSnapshotInternal(File scanRoot, boolean looseFile) {
         List<File> musicFiles = new ArrayList<>();
-        if (looseFile) {
-            File[] files = scanRoot.listFiles();
-            if (files != null) {
-                for (File file : files) {
-                    if (file.isFile() && isMusicFile(file)) musicFiles.add(file);
+        List<File> cueFiles = new ArrayList<>();
+        boolean[] hasTemp = {false};
+        Path scanRootReal = resolveRealPathStrict(scanRoot);
+        if (scanRoot != null && scanRoot.isDirectory() && scanRootReal != null) {
+            if (looseFile) {
+                File[] files = scanRoot.listFiles();
+                if (files != null) {
+                    for (File file : files) {
+                        if (!file.isFile() || !isContainedRealPath(file, scanRootReal)) continue;
+                        if (isTempDownloadFileName(file.getName())) {
+                            hasTemp[0] = true;
+                        } else if (isMusicFile(file)) {
+                            musicFiles.add(file);
+                        } else if (file.getName().toLowerCase(Locale.ROOT).endsWith(".cue")) {
+                            cueFiles.add(file);
+                        }
+                    }
+                }
+            } else {
+                Set<Path> visitedDirs = new HashSet<>();
+                visitedDirs.add(scanRootReal);
+                collectAlbumScopeEntries(scanRoot, scanRootReal, visitedDirs, musicFiles, cueFiles, hasTemp, false);
+            }
+        }
+
+        Path rootPath = scanRoot == null ? null : scanRoot.toPath().toAbsolutePath().normalize();
+        record StatEntry(File file, String relativeKey, String entrySig, String fullSignature, long length, long modified) {}
+
+        List<StatEntry> audioStats = new ArrayList<>(musicFiles.size());
+        boolean hasZeroByte = false;
+        long latestModified = 0L;
+        for (File f : musicFiles) {
+            String rel = relativeKeyOf(rootPath, f);
+            long len = f.length();
+            long mod = f.lastModified();
+            if (len <= 0L) hasZeroByte = true;
+            if (mod > latestModified) latestModified = mod;
+            String entrySig = len + "|" + mod;
+            audioStats.add(new StatEntry(f, rel, entrySig, rel + "|" + entrySig, len, mod));
+        }
+        audioStats.sort(Comparator.comparing(StatEntry::relativeKey));
+
+        List<File> orderedAudio = new ArrayList<>(audioStats.size());
+        List<String> audioEntries = new ArrayList<>(audioStats.size());
+        Set<String> audioRelativeKeys = new LinkedHashSet<>(audioStats.size());
+        Map<String, String> audioEntrySignatures = new LinkedHashMap<>(audioStats.size());
+        for (StatEntry entry : audioStats) {
+            orderedAudio.add(entry.file());
+            audioEntries.add(entry.fullSignature());
+            audioRelativeKeys.add(entry.relativeKey());
+            audioEntrySignatures.put(entry.relativeKey(), entry.entrySig());
+        }
+
+        List<StatEntry> cueStats = new ArrayList<>(cueFiles.size());
+        for (File f : cueFiles) {
+            String rel = relativeKeyOf(rootPath, f);
+            String entrySig = f.length() + "|" + f.lastModified();
+            cueStats.add(new StatEntry(f, rel, entrySig, rel + "|" + entrySig, f.length(), f.lastModified()));
+        }
+        cueStats.sort(Comparator.comparing(StatEntry::relativeKey));
+        List<File> orderedCues = new ArrayList<>(cueStats.size());
+        List<String> cueEntries = new ArrayList<>(cueStats.size());
+        for (StatEntry entry : cueStats) {
+            orderedCues.add(entry.file());
+            cueEntries.add(entry.fullSignature());
+        }
+
+        FolderAudioSnapshot snapshot = new FolderAudioSnapshot(
+            scanRoot == null ? "" : scanRoot.getAbsolutePath(),
+            audioEntries,
+            audioRelativeKeys,
+            audioEntrySignatures,
+            cueEntries,
+            hasTemp[0],
+            hasZeroByte,
+            latestModified
+        );
+        return new SnapshotCapture(snapshot, orderedAudio, orderedCues);
+    }
+
+    private void collectAlbumScopeEntries(File directory, Path scanRootReal, Set<Path> visitedDirs,
+                                          List<File> audioFiles, List<File> cueFiles,
+                                          boolean[] hasTemp, boolean insideDiscFolder) {
+        if (!directory.isDirectory()) {
+            return;
+        }
+        File[] files = directory.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File file : files) {
+            Path path = file.toPath();
+            if (Files.isDirectory(path)) {
+                if (!insideDiscFolder && !isDiscFolderName(file.getName())) {
+                    continue;
+                }
+                // 拒绝越界目录符号链接及循环/分叉重复遍历
+                if (Files.isSymbolicLink(path)) {
+                    log.debug("跳过目录符号链接: {}", file);
+                    continue;
+                }
+                Path childReal = resolveRealPathStrict(file);
+                if (childReal == null || !childReal.startsWith(scanRootReal) || !visitedDirs.add(childReal)) {
+                    log.debug("跳过越界或已访问子目录: {}", file);
+                    continue;
+                }
+                collectAlbumScopeEntries(file, scanRootReal, visitedDirs, audioFiles, cueFiles, hasTemp, true);
+            } else if (Files.isRegularFile(path)) {
+                if (!isContainedRealPath(file, scanRootReal)) {
+                    log.debug("跳过越界文件符号链接: {}", file);
+                    continue;
+                }
+                String name = file.getName();
+                if (isTempDownloadFileName(name)) {
+                    hasTemp[0] = true;
+                } else if (isMusicFile(file)) {
+                    audioFiles.add(file);
+                } else if (name.toLowerCase(Locale.ROOT).endsWith(".cue")) {
+                    cueFiles.add(file);
                 }
             }
-        } else {
-            collectAudioFilesForMarking(scanRoot, musicFiles);
         }
+    }
+
+    private static Path resolveRealPathStrict(File file) {
+        if (file == null) {
+            return null;
+        }
+        try {
+            return file.toPath().toRealPath();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static boolean isContainedRealPath(File file, Path scanRootReal) {
+        if (file == null || scanRootReal == null) {
+            return false;
+        }
+        Path real = resolveRealPathStrict(file);
+        return real != null && real.startsWith(scanRootReal);
+    }
+
+    public static boolean isTempDownloadFileName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".!qb") || lower.endsWith(".part") || lower.endsWith(".ut!")
+            || lower.endsWith(".crdownload") || lower.endsWith(".tmp") || lower.endsWith(".download");
+    }
+
+    private static String relativeKeyOf(Path rootPath, File file) {
+        if (rootPath != null) {
+            try {
+                return rootPath.relativize(file.toPath().toAbsolutePath().normalize())
+                    .toString().replace('\\', '/');
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return file.getAbsolutePath().replace('\\', '/');
+    }
+
+    private MusicFileCountResult doInspect(File scanRoot, boolean looseFile, SnapshotCapture capture) {
+        List<File> musicFiles = capture.audioFiles;
 
         int count = Math.max(1, musicFiles.size());
 
@@ -169,9 +456,12 @@ public class FileSystemUtils {
 
         if (musicFiles.isEmpty()) hardReasons.add("目录扫描未找到音乐文件");
         if (looseFile && musicFiles.size() > 1) hardReasons.add("监控目录根部混有多个散落音乐文件");
-        if (containsTempFileRecursively(scanRoot)) hardReasons.add("目录中存在下载临时文件（目录尚未完整）");
-        if (containsCueFile(scanRoot) && musicFiles.size() > 1) {
-            hardReasons.add("CUE 与多个音频文件并存，可能重复统计源大文件");
+        if (capture.snapshot.hasTempFiles()) hardReasons.add("目录中存在下载临时文件（目录尚未完整）");
+        if (!capture.cueFiles.isEmpty() && musicFiles.size() > 1) {
+            String cueHardReason = evaluateCueReliability(scanRoot, capture.cueFiles, musicFiles);
+            if (cueHardReason != null) {
+                hardReasons.add(cueHardReason);
+            }
         }
 
         for (File file : musicFiles) {
@@ -244,29 +534,376 @@ public class FileSystemUtils {
             log.warn("{} 中共有 {} 个音乐文件，但曲目数输入不可靠: {}",
                 scanRoot.getName(), count, String.join("；", hardReasons));
         }
-        return new MusicFileCountResult(count, reliable, hardReasons, softReasons);
+        return new MusicFileCountResult(count, reliable, hardReasons, softReasons, capture.snapshot, musicFiles);
     }
 
-    private boolean containsTempFileRecursively(File directory) {
-        File[] files = directory.listFiles();
-        if (files == null) return false;
-        for (File file : files) {
-            if (file.isDirectory() && containsTempFileRecursively(file)) return true;
-            String name = file.getName().toLowerCase(Locale.ROOT);
-            if (file.isFile() && (name.endsWith(".!qb") || name.endsWith(".part") || name.endsWith(".ut!") ||
-                name.endsWith(".crdownload") || name.endsWith(".tmp") || name.endsWith(".download"))) return true;
+    /**
+     * 评估专辑范围内全部 .cue 文件是否会导致重复统计整轨大文件。
+     *
+     * <p>基于本次快照已验证在专辑边界内的音频文件建立内存索引（拒绝越界软链与非专辑子目录），
+     * 按解析后的规范音频身份统计每个物理音频文件拥有的音频轨数（以 INDEX 01 所在 FILE 为主归属，
+     * 兼容 EAC noncompliant pregap），严格拒绝畸形指令与歧义匹配。</p>
+     *
+     * @return null 表示确认为标准分轨 CUE；非 null 为应加入 hardReasons 的不可靠原因
+     */
+    private String evaluateCueReliability(File scanRoot, List<File> cueFiles, List<File> scopedAudioFiles) {
+        Path scanRootReal = resolveRealPathStrict(scanRoot);
+        if (scanRootReal == null) {
+            return "专辑根目录无法解析，无法安全确认 CUE 曲目数";
         }
-        return false;
+        AlbumAudioIndex audioIndex = AlbumAudioIndex.build(scanRootReal, scopedAudioFiles);
+        for (File cueFile : cueFiles) {
+            Path cueReal = resolveRealPathStrict(cueFile);
+            if (cueReal == null || !cueReal.startsWith(scanRootReal)) {
+                return "CUE 文件路径越界或无法解析（" + cueFile.getName() + "），无法安全确认曲目数";
+            }
+            Path cueParentReal = cueReal.getParent();
+            if (cueParentReal == null || !cueParentReal.startsWith(scanRootReal)) {
+                return "CUE 文件目录无效，无法安全确认曲目数";
+            }
+            String cueDirRel = scanRootReal.relativize(cueParentReal).toString().replace('\\', '/');
+            List<String> lines = readCueLinesForReliability(cueFile, cueDirRel, audioIndex);
+            if (lines == null || lines.isEmpty()) {
+                return "CUE 文件无法读取或编码/内容异常（" + cueFile.getName() + "），无法安全确认是否存在整轨重复统计";
+            }
+            CueStructure structure = parseCueStructure(lines);
+            if (structure.malformed || structure.totalAudioTracks <= 0
+                || structure.trackWithoutFile || structure.audioTrackFileRefs.isEmpty()) {
+                return "CUE 文件缺少有效的 FILE/TRACK 结构或存在畸形指令（" + cueFile.getName() + "），无法安全确认曲目数";
+            }
+            // 先解析为唯一规范音频身份再按身份汇总轨数，防止 Album.flac / ./Album.flac / ALBUM.FLAC / Album.wav 拆分绕过
+            Map<String, Integer> tracksByResolvedIdentity = new LinkedHashMap<>();
+            for (String rawRef : structure.audioTrackFileRefs) {
+                String resolvedId = audioIndex.resolveUnique(cueDirRel, rawRef);
+                if (resolvedId == null) {
+                    return "CUE 引用的音频文件无法在专辑范围内唯一匹配（" + cueFile.getName() + "），可能存在整轨或越界引用";
+                }
+                int count = tracksByResolvedIdentity.merge(resolvedId, 1, Integer::sum);
+                if (count >= 2) {
+                    return "CUE 与多个音频文件并存且包含多轨整轨镜像引用（" + cueFile.getName() + "），可能重复统计源大文件";
+                }
+            }
+        }
+        return null;
     }
 
-    private boolean containsCueFile(File directory) {
-        File[] files = directory.listFiles();
-        if (files == null) return false;
-        for (File file : files) {
-            if (file.isDirectory() && containsCueFile(file)) return true;
-            if (file.isFile() && file.getName().toLowerCase(Locale.ROOT).endsWith(".cue")) return true;
+    /** 专辑作用域音频索引：严格限定于本次快照已验证真实路径 containment 的音频文件，支持大小写无关相对路径及目录+主干名唯一匹配。 */
+    private static final class AlbumAudioIndex {
+        private static final String AMBIGUOUS = "\0AMBIGUOUS\0";
+        private final Map<String, String> byLowerRelPath;
+        private final Map<String, String> byLowerDirAndStem;
+
+        private AlbumAudioIndex(Map<String, String> byLowerRelPath, Map<String, String> byLowerDirAndStem) {
+            this.byLowerRelPath = byLowerRelPath;
+            this.byLowerDirAndStem = byLowerDirAndStem;
         }
-        return false;
+
+        static AlbumAudioIndex build(Path scanRootReal, List<File> scopedAudioFiles) {
+            Map<String, String> byRel = new HashMap<>();
+            Map<String, String> byDirStem = new HashMap<>();
+            for (File f : scopedAudioFiles) {
+                Path real = resolveRealPathStrict(f);
+                if (real == null || !real.startsWith(scanRootReal)) {
+                    continue;
+                }
+                String rel = scanRootReal.relativize(real).toString().replace('\\', '/');
+                String identity = real.toString();
+                String lowerRel = rel.toLowerCase(Locale.ROOT);
+                byRel.merge(lowerRel, identity, (oldV, newV) -> oldV.equals(newV) ? oldV : AMBIGUOUS);
+
+                int slash = rel.lastIndexOf('/');
+                String parentLower = (slash >= 0 ? rel.substring(0, slash) : "").toLowerCase(Locale.ROOT);
+                String name = slash >= 0 ? rel.substring(slash + 1) : rel;
+                String stemLower = fileStem(name).toLowerCase(Locale.ROOT);
+                if (!stemLower.isEmpty()) {
+                    String dirStemKey = parentLower + "\0" + stemLower;
+                    byDirStem.merge(dirStemKey, identity, (oldV, newV) -> oldV.equals(newV) ? oldV : AMBIGUOUS);
+                }
+            }
+            return new AlbumAudioIndex(byRel, byDirStem);
+        }
+
+        String resolveUnique(String cueDirRel, String rawRef) {
+            if (rawRef == null || rawRef.isBlank()) {
+                return null;
+            }
+            String normalizedRaw = rawRef.replace('\\', '/').trim();
+            if (normalizedRaw.startsWith("/") || normalizedRaw.matches("^[A-Za-z]:.*")) {
+                return null;
+            }
+            Path combined;
+            try {
+                Path refPath = Path.of(normalizedRaw);
+                if (refPath.isAbsolute()) {
+                    return null;
+                }
+                combined = (cueDirRel == null || cueDirRel.isEmpty())
+                    ? refPath.normalize()
+                    : Path.of(cueDirRel).resolve(refPath).normalize();
+            } catch (InvalidPathException e) {
+                return null;
+            }
+            if (combined.isAbsolute()) {
+                return null;
+            }
+            String rel = combined.toString().replace('\\', '/');
+            if (rel.isEmpty() || rel.equals("..") || rel.startsWith("../") || rel.contains("/../")) {
+                return null;
+            }
+            String lowerRel = rel.toLowerCase(Locale.ROOT);
+            String exact = byLowerRelPath.get(lowerRel);
+            if (exact != null) {
+                return AMBIGUOUS.equals(exact) ? null : exact;
+            }
+            int slash = lowerRel.lastIndexOf('/');
+            String parentLower = slash >= 0 ? lowerRel.substring(0, slash) : "";
+            String fileName = slash >= 0 ? lowerRel.substring(slash + 1) : lowerRel;
+            String stemLower = fileStem(fileName);
+            if (stemLower.isEmpty()) {
+                return null;
+            }
+            String byStem = byLowerDirAndStem.get(parentLower + "\0" + stemLower);
+            return (byStem == null || AMBIGUOUS.equals(byStem)) ? null : byStem;
+        }
+    }
+
+    private static final class CueStructure {
+        final List<String> audioTrackFileRefs = new ArrayList<>();
+        int totalAudioTracks = 0;
+        boolean trackWithoutFile = false;
+        boolean malformed = false;
+    }
+
+    private static CueStructure parseCueStructure(List<String> lines) {
+        CueStructure result = new CueStructure();
+        String currentFile = null;
+        boolean inAudioTrack = false;
+        String pendingDeclaredFile = null;
+        boolean currentTrackAssigned = false;
+
+        for (String rawLine : lines) {
+            if (rawLine == null) {
+                continue;
+            }
+            String line = rawLine.trim();
+            if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+                line = line.substring(1).trim();
+            }
+            if (line.isEmpty()) {
+                continue;
+            }
+            String upper = line.toUpperCase(Locale.ROOT);
+            if (upper.startsWith("FILE ") || upper.startsWith("FILE\t") || upper.equals("FILE")) {
+                String parsedRef = extractCueFileReference(line);
+                if (parsedRef == null) {
+                    result.malformed = true;
+                    return result;
+                }
+                currentFile = parsedRef;
+            } else if (upper.startsWith("TRACK ") || upper.startsWith("TRACK\t") || upper.equals("TRACK")) {
+                if (inAudioTrack && !currentTrackAssigned) {
+                    assignCueTrackOwner(result, pendingDeclaredFile);
+                }
+                String[] parts = line.split("\\s+");
+                if (parts.length != 3 || !isValidCueTrackNumber(parts[1])) {
+                    result.malformed = true;
+                    return result;
+                }
+                String mode = parts[2].toUpperCase(Locale.ROOT);
+                if (!VALID_CUE_TRACK_MODES.contains(mode)) {
+                    result.malformed = true;
+                    return result;
+                }
+                if ("AUDIO".equals(mode)) {
+                    inAudioTrack = true;
+                    pendingDeclaredFile = currentFile;
+                    currentTrackAssigned = false;
+                    result.totalAudioTracks++;
+                } else {
+                    // 合法的 CD-Extra 数据轨（如 MODE1/2352）
+                    inAudioTrack = false;
+                    pendingDeclaredFile = null;
+                    currentTrackAssigned = false;
+                }
+            } else if (upper.startsWith("INDEX ") || upper.startsWith("INDEX\t") || upper.equals("INDEX")) {
+                Matcher indexMatcher = CUE_INDEX_LINE.matcher(line);
+                if (!indexMatcher.matches()) {
+                    result.malformed = true;
+                    return result;
+                }
+                int indexNo = Integer.parseInt(indexMatcher.group(1));
+                if (indexNo == 1 && inAudioTrack) {
+                    if (currentTrackAssigned) {
+                        // 同一条音轨内重复出现 INDEX 01 属于结构异常
+                        result.malformed = true;
+                        return result;
+                    }
+                    assignCueTrackOwner(result, currentFile);
+                    currentTrackAssigned = true;
+                }
+            }
+        }
+        if (inAudioTrack && !currentTrackAssigned) {
+            assignCueTrackOwner(result, pendingDeclaredFile);
+        }
+        return result;
+    }
+
+    private static boolean isValidCueTrackNumber(String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > 2) {
+            return false;
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            if (!Character.isDigit(raw.charAt(i))) {
+                return false;
+            }
+        }
+        int num = Integer.parseInt(raw);
+        return num >= 1 && num <= 99;
+    }
+
+    private static void assignCueTrackOwner(CueStructure result, String fileRef) {
+        if (fileRef == null || fileRef.isBlank()) {
+            result.trackWithoutFile = true;
+            return;
+        }
+        result.audioTrackFileRefs.add(fileRef);
+    }
+
+    private static String extractCueFileReference(String line) {
+        String rest = line.length() > 4 ? line.substring(4).trim() : "";
+        if (rest.isEmpty()) {
+            return null;
+        }
+        String fileRef;
+        String tail;
+        if (rest.startsWith("\"")) {
+            int close = rest.indexOf('"', 1);
+            if (close <= 1) {
+                return null; // 未闭合引号或空文件名
+            }
+            fileRef = rest.substring(1, close);
+            tail = rest.substring(close + 1).trim();
+        } else {
+            String[] parts = rest.split("\\s+");
+            if (parts.length < 2) {
+                return null;
+            }
+            fileRef = parts[0];
+            tail = parts[1];
+            if (parts.length > 2) {
+                return null;
+            }
+        }
+        if (tail.isEmpty() || !VALID_CUE_FILE_TYPES.contains(tail.toUpperCase(Locale.ROOT))) {
+            return null;
+        }
+        return normalizeCueRef(fileRef);
+    }
+
+    private static String normalizeCueRef(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? null : trimmed.replace('\\', '/');
+    }
+
+    private List<String> readCueLinesForReliability(File cueFile, String cueDirRel, AlbumAudioIndex audioIndex) {
+        byte[] bytes = readBoundedBytes(cueFile, MAX_CUE_FILE_BYTES);
+        if (bytes == null || bytes.length == 0) {
+            return null;
+        }
+
+        // 1) BOM 检测（UTF-8 / UTF-16LE / UTF-16BE）
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            return decodeStrict(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+            return decodeStrict(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+            return decodeStrict(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
+        }
+
+        // 2) 严格 UTF-8
+        List<String> utf8 = decodeStrict(bytes, 0, bytes.length, StandardCharsets.UTF_8);
+        if (utf8 != null) {
+            return utf8;
+        }
+
+        // 3) 非 UTF-8 多编码回退：基于专辑音频索引择优，零额外磁盘 stat
+        List<String> bestLines = null;
+        int bestMatches = -1;
+        for (String charsetName : List.of("Shift_JIS", "GB18030", "Windows-1252")) {
+            if (!Charset.isSupported(charsetName)) {
+                continue;
+            }
+            List<String> decoded = decodeStrict(bytes, 0, bytes.length, Charset.forName(charsetName));
+            if (decoded == null) {
+                continue;
+            }
+            CueStructure probe = parseCueStructure(decoded);
+            if (probe.malformed) {
+                continue;
+            }
+            int matches = 0;
+            for (String ref : probe.audioTrackFileRefs) {
+                if (audioIndex.resolveUnique(cueDirRel, ref) != null) {
+                    matches++;
+                }
+            }
+            if (matches > bestMatches) {
+                bestMatches = matches;
+                bestLines = decoded;
+            }
+        }
+        return bestLines;
+    }
+
+    /** 单流有界读取（最多 maxBytes 字节），避免先查 size 再全读之间的文件增长竞态。 */
+    private static byte[] readBoundedBytes(File file, long maxBytes) {
+        try (java.io.InputStream in = Files.newInputStream(file.toPath());
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            long total = 0L;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) {
+                    return null;
+                }
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            log.debug("读取 CUE 文件失败: {} - {}", file.getName(), e.getMessage());
+            return null;
+        }
+    }
+
+    private static List<String> decodeStrict(byte[] bytes, int offset, int length, Charset charset) {
+        CharsetDecoder decoder = charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            String text = decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString();
+            if (text.indexOf('\u0000') >= 0) {
+                return null; // 含 NUL 字节说明疑似二进制损坏文件
+            }
+            String[] split = text.split("\\r?\\n");
+            return Arrays.asList(split);
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    private static String fileStem(String fileName) {
+        if (fileName == null) {
+            return "";
+        }
+        int dot = fileName.lastIndexOf('.');
+        return dot > 0 ? fileName.substring(0, dot) : fileName;
     }
 
     private int parseLeadingNumber(String value, int fallback) {
@@ -306,12 +943,23 @@ public class FileSystemUtils {
         private final boolean reliable;
         private final List<String> reasons;
         private final List<String> softReasons;
+        private final FolderAudioSnapshot snapshot;
+        private final List<File> audioFiles;
 
         public MusicFileCountResult(int count, boolean reliable, List<String> reasons, List<String> softReasons) {
+            this(count, reliable, reasons, softReasons, null, Collections.emptyList());
+        }
+
+        public MusicFileCountResult(int count, boolean reliable, List<String> reasons, List<String> softReasons,
+                                    FolderAudioSnapshot snapshot, List<File> audioFiles) {
             this.count = count;
             this.reliable = reliable;
             this.reasons = Collections.unmodifiableList(new ArrayList<>(reasons));
             this.softReasons = Collections.unmodifiableList(new ArrayList<>(softReasons));
+            this.snapshot = snapshot;
+            this.audioFiles = audioFiles == null
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(audioFiles));
         }
 
         public int getCount() { return count; }
@@ -319,6 +967,8 @@ public class FileSystemUtils {
         public boolean isReliable() { return reliable; }
         public List<String> getReasons() { return reasons; }
         public List<String> getSoftReasons() { return softReasons; }
+        public FolderAudioSnapshot getSnapshot() { return snapshot; }
+        public List<File> getAudioFiles() { return audioFiles; }
         public boolean hasSoftConcerns() { return !softReasons.isEmpty(); }
         /** 是否允许用第一首文件就锁定整个文件夹（需要最强的输入保证） */
         public boolean isSafeForFastLock() { return reliable && softReasons.isEmpty(); }
@@ -499,10 +1149,17 @@ public class FileSystemUtils {
      * 不能混进本专辑的曲目数 / 时长序列。</p>
      */
     public void collectAudioFilesForMarking(File directory, java.util.List<File> result) {
-        collectAlbumAudioFiles(directory, result, false);
+        Path rootReal = resolveRealPathStrict(directory);
+        if (rootReal == null) {
+            return;
+        }
+        Set<Path> visitedDirs = new HashSet<>();
+        visitedDirs.add(rootReal);
+        collectAlbumAudioFiles(directory, rootReal, visitedDirs, result, false);
     }
 
-    private void collectAlbumAudioFiles(File directory, java.util.List<File> result, boolean insideDiscFolder) {
+    private void collectAlbumAudioFiles(File directory, Path rootReal, Set<Path> visitedDirs,
+                                        java.util.List<File> result, boolean insideDiscFolder) {
         if (!directory.isDirectory()) {
             return;
         }
@@ -513,12 +1170,21 @@ public class FileSystemUtils {
         }
         
         for (File file : files) {
-            if (file.isDirectory()) {
-                // 只进入碟片子目录；碟片目录内部则完整递归
-                if (insideDiscFolder || isDiscFolderName(file.getName())) {
-                    collectAlbumAudioFiles(file, result, true);
+            Path path = file.toPath();
+            if (Files.isDirectory(path)) {
+                // 只进入碟片子目录；碟片目录内部则完整递归，且拒绝目录符号链接和循环遍历
+                if (!insideDiscFolder && !isDiscFolderName(file.getName())) {
+                    continue;
                 }
-            } else if (isMusicFile(file)) {
+                if (Files.isSymbolicLink(path)) {
+                    continue;
+                }
+                Path childReal = resolveRealPathStrict(file);
+                if (childReal == null || !childReal.startsWith(rootReal) || !visitedDirs.add(childReal)) {
+                    continue;
+                }
+                collectAlbumAudioFiles(file, rootReal, visitedDirs, result, true);
+            } else if (Files.isRegularFile(path) && isMusicFile(file) && isContainedRealPath(file, rootReal)) {
                 // 添加音频文件
                 result.add(file);
             }

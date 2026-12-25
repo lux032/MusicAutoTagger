@@ -158,7 +158,8 @@ public class CoverArtArchiveClient {
 
                 long delayMs = MusicBrainzClient.retryDelayMs(e, retryCount);
                 log.warn("下载封面图片失败(第{}/{}次尝试): {} - {}秒后重试",
-                    retryCount, MusicBrainzClient.MAX_RETRIES, e.getMessage(), delayMs / 1000);
+                    retryCount, MusicBrainzClient.MAX_RETRIES, e.getMessage(),
+                    String.format(Locale.ROOT, "%.1f", delayMs / 1000.0));
 
                 try {
                     Thread.sleep(delayMs);

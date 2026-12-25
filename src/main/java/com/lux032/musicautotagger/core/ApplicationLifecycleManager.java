@@ -224,6 +224,7 @@ public class ApplicationLifecycleManager {
         );
         audioFileProcessorService.setReviewQueueService(reviewQueueService);
         audioFileProcessorService.setTelegramNotificationService(telegramNotificationService);
+        reviewResolutionService.setAudioFileProcessorService(audioFileProcessorService);
 
         // 历史记录的封面回填（设置面板里手动触发，不自动跑）
         coverBackfillService = new CoverBackfillService(processedLogger, musicBrainzClient, coverArtService);
@@ -264,6 +265,7 @@ public class ApplicationLifecycleManager {
             tagWriter, coverCandidateService, processedLogger);
         coverMissingService.setRecoveryService(recoveryService);
         coverMissingService.setCoverSearchService(coverSearchService);
+        coverMissingService.setAudioFileProcessorService(audioFileProcessorService);
         if (recoveryService.getSearchQueueService() != null) {
             recoveryService.getSearchQueueService().setCoverSearchService(coverSearchService);
         }
@@ -292,6 +294,9 @@ public class ApplicationLifecycleManager {
         processedRecordService.setMusicBrainzClient(musicBrainzClient);
         processedRecordService.setFingerprintService(fingerprintService);
         processedRecordService.setTagWriter(tagWriter);
+        processedRecordService.setQuickScanService(quickScanService);
+        processedRecordService.setAudioFileProcessorService(audioFileProcessorService);
+        processedRecordService.setAlbumBatchProcessor(albumBatchProcessor);
         processedRecordService.setActiveCreditsContributionLookup((relId, dirHint) ->
             contributionStore.findActiveCreditsEnrichmentByReleaseId(relId, dirHint)
                 .map(com.lux032.musicautotagger.model.MbContributionItem::getId)

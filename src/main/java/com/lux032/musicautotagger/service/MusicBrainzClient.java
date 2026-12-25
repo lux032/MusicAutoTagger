@@ -97,10 +97,29 @@ public class MusicBrainzClient {
 
     private long lastRequestTime = 0;
     private static final long REQUEST_INTERVAL = 1000; // MusicBrainz 要求至少1秒间隔
-    static final int MAX_RETRIES = 3; // 最大重试次数
-    private static final long RETRY_DELAY_MS = 10000; // 首次重试间隔10秒,之后指数退避
+    static final int MAX_RETRIES = 4; // 最大重试次数（最多 5 次尝试，覆盖 1s->2s->4s->8s 退避窗口）
+    private static final long RETRY_AFTER_BACKOFF_BASE_MS = 1000; // 带 Retry-After 时的指数退避基数：1s/2s/4s/8s
+    private static final long RETRY_DELAY_MS = 10000; // 无 Retry-After 时的首次重试间隔10秒,之后指数退避
     private static final long MAX_RETRY_DELAY_MS = 60000; // 单次重试等待上限60秒
+    static final long MIN_RETRY_JITTER_MS = 100; // 正向随机抖动下限（保证绝不短于 Retry-After）
+    static final long MAX_RETRY_JITTER_MS = 400; // 正向随机抖动上限
     private final ThreadLocal<java.util.function.BooleanSupplier> attemptBudgetGate = new ThreadLocal<>();
+
+    @FunctionalInterface
+    interface RetrySleeper {
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    private volatile RetrySleeper retrySleeper = Thread::sleep;
+    private volatile RetrySleeper rateLimitSleeper = Thread::sleep;
+
+    void setRetrySleeperForTesting(RetrySleeper sleeper) {
+        this.retrySleeper = sleeper != null ? sleeper : Thread::sleep;
+    }
+
+    void setRateLimitSleeperForTesting(RetrySleeper sleeper) {
+        this.rateLimitSleeper = sleeper != null ? sleeper : Thread::sleep;
+    }
 
     /** 当单次解析会话已耗尽出站 HTTP 尝试预算（含重试）时立即中止请求。 */
     static final class BudgetExhaustedException extends IOException {
@@ -2310,6 +2329,18 @@ public class MusicBrainzClient {
             if (gate != null && !gate.getAsBoolean()) {
                 throw new BudgetExhaustedException();
             }
+            if (retryCount > 0) {
+                // 每次重试前同样通过共享同步限流器准入，防止退避期间被并发调用占走槽位后 <1s 连发
+                try {
+                    rateLimit();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("限流等待被中断", ie);
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("限流等待被中断", new InterruptedException("cancelled"));
+                }
+            }
             try {
                 HttpGet httpGet = new HttpGet(url);
                 httpGet.setHeader("User-Agent", config.getUserAgent());
@@ -2330,9 +2361,12 @@ public class MusicBrainzClient {
                     }
 
                     // 4xx(如 404 查无此记录)重试也不会改变结果,直接失败,
-                    // 免得为一个合法的"没查到"白等 3 次重试
+                    // 免得为一个合法的"没查到"白等多次重试
                     log.error("MusicBrainz API 请求失败: {} - {}", statusCode, responseBody);
                     throw new NonRetryableHttpException(statusCode);
+                } finally {
+                    // 在响应体消费与连接关闭完成后记录完成时间戳（含异常退出）
+                    recordRequestTimestamp();
                 }
                 
             } catch (NonRetryableHttpException | BudgetExhaustedException e) {
@@ -2344,10 +2378,11 @@ public class MusicBrainzClient {
                 if (retryCount <= MAX_RETRIES) {
                     long delayMs = retryDelayMs(e, retryCount);
                     log.warn("网络请求失败(第{}/{}次尝试): {} - {}秒后重试",
-                        retryCount, MAX_RETRIES, e.getMessage(), delayMs / 1000);
+                        retryCount, MAX_RETRIES, e.getMessage(),
+                        String.format(Locale.ROOT, "%.1f", delayMs / 1000.0));
                     
                     try {
-                        Thread.sleep(delayMs);
+                        retrySleeper.sleep(delayMs);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         throw new IOException("重试等待被中断", ie);
@@ -3445,36 +3480,71 @@ public class MusicBrainzClient {
     }
 
     /**
-     * 解析 Retry-After 响应头(仅支持秒数形式,MusicBrainz 与 CAA 用的就是这种)
-     * @return 毫秒数,无法解析时返回 -1
+     * 解析 Retry-After 响应头（支持正整数秒数及 RFC 7231 HTTP-date 格式）
+     * @return 毫秒数，无法解析或已过期时返回 -1
      */
     static long retryAfterMillis(HttpResponse response) {
+        if (response == null) {
+            return -1;
+        }
         Header header = response.getFirstHeader("Retry-After");
         if (header == null || header.getValue() == null) {
             return -1;
         }
+        return parseRetryAfterHeaderValue(header.getValue(), System.currentTimeMillis());
+    }
+
+    static long parseRetryAfterHeaderValue(String rawValue, long nowEpochMs) {
+        if (rawValue == null || rawValue.isBlank()) {
+            return -1;
+        }
+        String trimmed = rawValue.trim();
         try {
-            long seconds = Long.parseLong(header.getValue().trim());
-            return seconds > 0 ? seconds * 1000 : -1;
-        } catch (NumberFormatException e) {
+            long seconds = Long.parseLong(trimmed);
+            if (seconds <= 0) {
+                return -1;
+            }
+            return seconds >= Long.MAX_VALUE / 1000L ? Long.MAX_VALUE : seconds * 1000L;
+        } catch (NumberFormatException ignored) {
+            // 回退尝试 RFC 7231 HTTP-date 格式
+        }
+        try {
+            long targetMs = java.time.ZonedDateTime
+                .parse(trimmed, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                .toInstant()
+                .toEpochMilli();
+            long delta = targetMs - nowEpochMs;
+            return delta > 0 ? delta : -1;
+        } catch (Exception ignored) {
             return -1;
         }
     }
 
     /**
-     * 计算本次重试的等待时间
-     * 服务端明确给了 Retry-After 就听它的,否则指数退避(10s/20s/40s),
-     * 避免被限流时还以固定频率继续打
+     * 计算本次重试的等待时间：
+     * - 携带 Retry-After 时取 max(Retry-After, 1s * 2^(attempt-1)) 并叠加正向小幅抖动（避免 Retry-After: 1s 紧循环撞窗）；
+     * - 未携带 Retry-After 时按指数退避（10s/20s/40s/60s）并叠加正向抖动；
+     * - 所有分支均封顶于 MAX_RETRY_DELAY_MS（60s）。
      */
     static long retryDelayMs(Exception e, int attempt) {
-        if (e instanceof RetryableHttpException) {
-            long retryAfter = ((RetryableHttpException) e).getRetryAfterMillis();
+        long jitter = java.util.concurrent.ThreadLocalRandom.current()
+            .nextLong(MIN_RETRY_JITTER_MS, MAX_RETRY_JITTER_MS + 1);
+        return retryDelayMs(e, attempt, jitter);
+    }
+
+    static long retryDelayMs(Exception e, int attempt, long jitterMs) {
+        int safeShift = Math.min(Math.max(0, attempt - 1), 8);
+        long positiveJitter = Math.min(Math.max(0L, jitterMs), MAX_RETRY_DELAY_MS);
+        if (e instanceof RetryableHttpException retryable) {
+            long retryAfter = retryable.getRetryAfterMillis();
             if (retryAfter > 0) {
-                return Math.min(retryAfter, MAX_RETRY_DELAY_MS);
+                long backoff = RETRY_AFTER_BACKOFF_BASE_MS << safeShift;
+                long base = Math.min(Math.max(retryAfter, backoff), MAX_RETRY_DELAY_MS);
+                return Math.min(base + positiveJitter, MAX_RETRY_DELAY_MS);
             }
         }
-        long delay = RETRY_DELAY_MS << Math.min(attempt - 1, 8);
-        return Math.min(delay, MAX_RETRY_DELAY_MS);
+        long delay = Math.min(RETRY_DELAY_MS << safeShift, MAX_RETRY_DELAY_MS);
+        return Math.min(delay + positiveJitter, MAX_RETRY_DELAY_MS);
     }
 
     /**
@@ -3520,10 +3590,19 @@ public class MusicBrainzClient {
         if (timeSinceLastRequest < REQUEST_INTERVAL) {
             long sleepTime = REQUEST_INTERVAL - timeSinceLastRequest;
             log.debug("等待 {} ms 以符合 API 速率限制", sleepTime);
-            Thread.sleep(sleepTime);
+            rateLimitSleeper.sleep(sleepTime);
         }
         
         lastRequestTime = System.currentTimeMillis();
+    }
+
+    /** 刷新最近一次实际出站请求时间戳，避免重试刚结束后的紧邻调用 0ms 撞上限流。 */
+    synchronized void recordRequestTimestamp() {
+        lastRequestTime = Math.max(lastRequestTime, System.currentTimeMillis());
+    }
+
+    synchronized long getLastRequestTimeForTesting() {
+        return lastRequestTime;
     }
     
     /**

@@ -33,6 +33,11 @@ monitor.outputDirectory=/app/tagged_music
 # Recommended: 30-60 seconds, adjust based on download frequency
 monitor.scanInterval=30
 
+# Album folder quiescence wait before processing (seconds, 0-300, 0 disables folder wait)
+# Prevents starting album matching mid-copy while tracks are still arriving in a subdirectory.
+# Single loose files in monitor.directory root are unaffected.
+monitor.folderStabilitySeconds=5
+
 # ========================================
 # MusicBrainz API Configuration
 # ========================================

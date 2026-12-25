@@ -26,6 +26,8 @@ public class MusicConfig {
     private String monitorDirectory;
     private String outputDirectory; // 输出目录
     private int scanIntervalSeconds;
+    /** 专辑子目录静默稳定等待时间（秒）：0 表示关闭目录级等待，默认 5 秒。 */
+    private volatile int folderStabilitySeconds = 5;
     
     // MusicBrainz API 配置
     private String musicBrainzApiUrl;
@@ -530,6 +532,7 @@ public class MusicConfig {
         this.monitorDirectory = System.getProperty("user.home") + "/Downloads";
         this.outputDirectory = System.getProperty("user.home") + "/Music/Tagged";
         this.scanIntervalSeconds = 30;
+        this.folderStabilitySeconds = 5;
         this.musicBrainzApiUrl = "https://musicbrainz.org/ws/2";
         this.coverArtApiUrl = "https://coverartarchive.org";
         this.userAgent = "MusicDemo/1.0 ( contact@example.com )";
@@ -733,6 +736,11 @@ public class MusicConfig {
                 this.scanIntervalSeconds = parseIntInRange(
                     props.getProperty("monitor.scanInterval"), this.scanIntervalSeconds, 1, 86400,
                     "monitor.scanInterval");
+            }
+            if (props.containsKey("monitor.folderStabilitySeconds")) {
+                this.folderStabilitySeconds = parseIntInRange(
+                    props.getProperty("monitor.folderStabilitySeconds"), this.folderStabilitySeconds, 0, 300,
+                    "monitor.folderStabilitySeconds");
             }
             if (props.containsKey("musicbrainz.apiUrl")) {
                 this.musicBrainzApiUrl = props.getProperty("musicbrainz.apiUrl");
@@ -1347,6 +1355,7 @@ public class MusicConfig {
         props.setProperty("monitor.directory", monitorDirectory);
         props.setProperty("monitor.outputDirectory", outputDirectory);
         props.setProperty("monitor.scanInterval", String.valueOf(scanIntervalSeconds));
+        props.setProperty("monitor.folderStabilitySeconds", String.valueOf(folderStabilitySeconds));
         props.setProperty("musicbrainz.apiUrl", musicBrainzApiUrl);
         props.setProperty("musicbrainz.coverArtApiUrl", coverArtApiUrl);
         props.setProperty("musicbrainz.userAgent", userAgent);

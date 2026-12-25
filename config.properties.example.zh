@@ -33,6 +33,10 @@ monitor.outputDirectory=/app/tagged_music
 # 建议值：30-60秒，根据下载频率调整
 monitor.scanInterval=30
 
+# 专辑子目录静默稳定等待时间（秒，0-300，0 表示关闭目录级等待）
+# 防止整张专辑仍在分批拷入时提前抢跑评估；监控目录根部的散落单曲不受此等待影响
+monitor.folderStabilitySeconds=5
+
 # ========================================
 # MusicBrainz API 配置
 # ========================================

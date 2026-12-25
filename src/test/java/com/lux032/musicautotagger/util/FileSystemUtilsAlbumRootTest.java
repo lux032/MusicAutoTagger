@@ -78,4 +78,58 @@ class FileSystemUtilsAlbumRootTest {
         assertFalse(FileSystemUtils.isDiscFolderName("CD Collection"));
         assertFalse(FileSystemUtils.isDiscFolderName("This game"));
     }
+
+    @Test
+    void inspectionCacheInvalidatesImmediatelyWhenFilesGrowFromThreeToTen() throws Exception {
+        File first = touch("GrowingAlbum/01.flac");
+        touch("GrowingAlbum/02.flac");
+        touch("GrowingAlbum/03.flac");
+
+        FileSystemUtils.MusicFileCountResult initial = utils.inspectMusicFilesInFolder(first);
+        assertEquals(3, initial.getCount());
+        assertNotNull(initial.getSnapshot());
+        assertEquals(3, initial.getAudioFiles().size());
+
+        // 30s TTL 内立刻追加 7 首新曲目，巡检缓存必须感知快照变化并立即返回 10 首
+        for (int i = 4; i <= 10; i++) {
+            touch(String.format("GrowingAlbum/%02d.flac", i));
+        }
+
+        FileSystemUtils.MusicFileCountResult updated = utils.inspectMusicFilesInFolder(first);
+        assertEquals(10, updated.getCount());
+        assertEquals(10, updated.getAudioFiles().size());
+        assertNotEquals(initial.getSnapshot(), updated.getSnapshot());
+    }
+
+    @Test
+    void folderStabilitySecondsConfigDefaultLoadSaveAndRangeValidation() throws Exception {
+        var spec = com.lux032.musicautotagger.config.ConfigFieldSpec.get("monitor.folderStabilitySeconds");
+        assertNotNull(spec);
+        assertEquals("5", spec.defaultValue());
+        assertFalse(spec.requiresRestart());
+        assertTrue(spec.isWithinRange(0));
+        assertTrue(spec.isWithinRange(5));
+        assertTrue(spec.isWithinRange(300));
+        assertFalse(spec.isWithinRange(-1));
+        assertFalse(spec.isWithinRange(301));
+
+        var ctor = MusicConfig.class.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        MusicConfig cfg = ctor.newInstance();
+        assertEquals(5, cfg.getFolderStabilitySeconds());
+
+        Path propsFile = monitor.resolve("test-stability.properties");
+        cfg.setFolderStabilitySeconds(12);
+        cfg.saveToFile(propsFile);
+
+        MusicConfig reloaded = ctor.newInstance();
+        reloaded.loadFromFile(propsFile);
+        assertEquals(12, reloaded.getFolderStabilitySeconds());
+
+        // 非法越界值应回退到默认值 5
+        Files.writeString(propsFile, "monitor.folderStabilitySeconds=999\n");
+        MusicConfig invalid = ctor.newInstance();
+        invalid.loadFromFile(propsFile);
+        assertEquals(5, invalid.getFolderStabilitySeconds());
+    }
 }

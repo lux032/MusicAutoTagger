@@ -37,8 +37,9 @@ public class AudioFileProcessorService {
     private final AudioFormatNormalizer audioFormatNormalizer;
     private final CueSplitService cueSplitService;
     private final FolderNormalizationCoordinator normalizationCoordinator;
-    /** 文件夹路径 -> 尚未处理的音乐文件数（批量 flush 后失效） */
-    private final Map<String, Integer> folderUnprocessedCounts = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 文件夹路径 -> 快照绑定的尚未处理音乐文件数（快照变化或批量 flush 后自动失效） */
+    private record SnapshotUnprocessedCount(FileSystemUtils.FolderAudioSnapshot snapshot, int count) {}
+    private final Map<String, SnapshotUnprocessedCount> folderUnprocessedCounts = new java.util.concurrent.ConcurrentHashMap<>();
     /** 人工确认队列（可选，未启用时为 null） */
     private ReviewQueueService reviewQueueService;
     /** 人工恢复任务显式指定的专辑根目录，避免隔离目录被误判为监控目录结构。 */
@@ -189,6 +190,8 @@ public class AudioFileProcessorService {
             int musicFilesInFolder = musicFileCount.getCount();
             boolean musicFilesCountReliable = musicFileCount.isReliable();
             boolean safeForFastLock = musicFileCount.isSafeForFastLock();
+            FileSystemUtils.FolderAudioSnapshot folderSnapshot = musicFileCount.getSnapshot();
+            List<File> currentFolderAudioFiles = musicFileCount.getAudioFiles();
             
             // 0.5.2 阶段六 #18：该文件夹已进入「待人工确认」队列时，不得再自动处理。
             // 待确认的文件故意不写标签、不改名、不移动，也就不会被记为 processed，
@@ -204,9 +207,21 @@ public class AudioFileProcessorService {
             boolean isLooseFileInMonitorRoot = explicitRecoveryRoot == null
                 && fileSystemUtils.isLooseFileInMonitorRoot(originalAudioFile);
 
+            // 0.6.5 将目录级内存缓存与当前音频快照同步：目录文件集合变化（如 3 首增至 10 首）时自动失效旧快照
+            if (!isLooseFileInMonitorRoot && folderSnapshot != null) {
+                boolean snapshotChanged = folderAlbumCache.syncFolderSnapshot(folderPath, folderSnapshot);
+                if (snapshotChanged) {
+                    folderUnprocessedCounts.remove(folderPath);
+                    if (quickScanService != null) {
+                        quickScanService.clearFolderCache(folderPath);
+                    }
+                }
+            }
+
             // 0.4 规格检查与规范化（文件夹级别）
             if (config.isAudioNormalizeEnabled()) {
-                normalizationPlan = getOrPrepareNormalizationPlan(originalAudioFile, albumRootDir, isLooseFileInMonitorRoot);
+                normalizationPlan = getOrPrepareNormalizationPlan(
+                    originalAudioFile, albumRootDir, isLooseFileInMonitorRoot, folderSnapshot, currentFolderAudioFiles);
                 normalizationResult = normalizationPlan.getResult(originalAudioFile);
                 processingAudioFile = normalizationResult.getProcessingFile();
             } else {
@@ -252,9 +267,11 @@ public class AudioFileProcessorService {
                     folderDurations = normalizationPlan.getOrComputeDurationSequence(fingerprintService);
                     folderAlbumCache.cacheFolderDurationSequence(folderPath, folderDurations);
                 } else if (explicitRecoveryRoot != null) {
-                    List<File> recoveryFiles = new ArrayList<>();
-                    fileSystemUtils.collectAudioFilesForMarking(explicitRecoveryRoot, recoveryFiles);
-                    recoveryFiles.sort(AudioFileOrdering.comparator());
+                    List<File> recoveryFiles = new ArrayList<>(currentFolderAudioFiles);
+                    if (recoveryFiles.isEmpty()) {
+                        fileSystemUtils.collectAudioFilesForMarking(explicitRecoveryRoot, recoveryFiles);
+                    }
+                    AudioFileOrdering.sort(recoveryFiles);
                     folderDurations = fingerprintService.extractDurationSequence(recoveryFiles);
                     folderAlbumCache.cacheFolderDurationSequence(folderPath, folderDurations);
                 }
@@ -262,7 +279,9 @@ public class AudioFileProcessorService {
                     originalAudioFile,
                     musicFilesInFolder,
                     musicFilesCountReliable,
-                    folderDurations
+                    folderDurations,
+                    folderSnapshot,
+                    currentFolderAudioFiles
                 );
 
                 if (quickResult != null && quickResult.isHighConfidence()) {
@@ -454,7 +473,7 @@ public class AudioFileProcessorService {
                         }
                         if (addedAsUnidentified) {
                             deferNormalizationCleanup = normalizationResult != null && normalizationResult.isConverted();
-                            finalizePendingIfComplete(folderPath, albumRootDir, musicFilesInFolder);
+                            finalizePendingIfComplete(folderPath, albumRootDir, musicFilesInFolder, folderSnapshot, currentFolderAudioFiles);
                             return ProcessResult.SUCCESS;
                         }
                         if (unidentified == null) {
@@ -891,7 +910,7 @@ public class AudioFileProcessorService {
                     return ProcessResult.SUCCESS;
                 }
                 deferNormalizationCleanup = normalizationResult != null && normalizationResult.isConverted();
-                finalizePendingIfComplete(folderPath, albumRootDir, musicFilesInFolder);
+                finalizePendingIfComplete(folderPath, albumRootDir, musicFilesInFolder, folderSnapshot, currentFolderAudioFiles);
             } else {
                 // 未锁定专辑：收集样本进行投票
                 log.info("启用文件夹级别专辑锁定（{}首音乐文件）", musicFilesInFolder);
@@ -932,7 +951,8 @@ public class AudioFileProcessorService {
                 // 关键：传入「剩余未处理文件数」而不是让 FolderAlbumCache 自己去看 pending 队列长度。
                 // pending 队列在第一个文件时恒为 1，会把所需样本数压到 1，
                 // 导致第一首文件立即以单样本进入普通分析，绕过快速通道的严格门槛。
-                int remainingUnprocessed = getRemainingUnprocessedCount(folderPath, albumRootDir);
+                int remainingUnprocessed = getRemainingUnprocessedCount(
+                    folderPath, albumRootDir, folderSnapshot, currentFolderAudioFiles);
                 String sampleKey;
                 try {
                     sampleKey = albumRootDir.toPath().toAbsolutePath().normalize()
@@ -1054,12 +1074,13 @@ public class AudioFileProcessorService {
      * 待处理文件已收齐但专辑仍未确定时收尾：按「专辑未确定」处理
      * （缺曲文件夹在其中进入待确认，普通文件夹按合成信息归档或进待确认）。
      */
-    private void finalizePendingIfComplete(String folderPath, File albumRootDir, int musicFilesInFolder) {
+    private void finalizePendingIfComplete(String folderPath, File albumRootDir, int musicFilesInFolder,
+                                           FileSystemUtils.FolderAudioSnapshot snapshot, List<File> currentAudioFiles) {
         if (albumBatchProcessor.getPendingFileCount(folderPath) <= 0) {
             return;
         }
         finalizePendingIfComplete(folderPath, albumRootDir, musicFilesInFolder,
-            getRemainingUnprocessedCount(folderPath, albumRootDir));
+            getRemainingUnprocessedCount(folderPath, albumRootDir, snapshot, currentAudioFiles));
     }
 
     private void finalizePendingIfComplete(String folderPath, File albumRootDir, int musicFilesInFolder,
@@ -1081,24 +1102,26 @@ public class AudioFileProcessorService {
     /**
      * 获取文件夹内「尚未被处理过」的音乐文件总数
      *
-     * 为什么需要它：
-     * 源文件处理后是被复制到输出目录而非移走，仍然留在监控目录里，
-     * 因此 countMusicFilesInFolder() 数的是磁盘上的全部文件，不会随处理进度缩小。
-     * 而样本收集需要知道「本次运行到底还有多少文件会进来」。
-     *
-     * 结果按文件夹缓存，避免 DB 模式下每个文件都做 N 次查询。
-     * 批量 flush 后会失效重算。
+     * 直接基于本次目录巡检得到的同一份 audioFiles 与 snapshot 计算并绑定快照缓存，
+     * 避免出现「巡检仍用 3 首旧快照、未处理计数却扫出 10 首」的口径分裂。
      */
-    private int getRemainingUnprocessedCount(String folderPath, File albumRootDir) {
-        Integer cached = folderUnprocessedCounts.get(folderPath);
-        if (cached != null) {
-            return cached;
+    private int getRemainingUnprocessedCount(String folderPath, File albumRootDir,
+                                             FileSystemUtils.FolderAudioSnapshot snapshot,
+                                             List<File> currentAudioFiles) {
+        SnapshotUnprocessedCount cached = folderUnprocessedCounts.get(folderPath);
+        if (cached != null && snapshot != null && java.util.Objects.equals(cached.snapshot(), snapshot)) {
+            return cached.count();
         }
 
         int count = 0;
         try {
-            List<File> audioFiles = new ArrayList<>();
-            fileSystemUtils.collectAudioFilesForMarking(albumRootDir, audioFiles);
+            List<File> audioFiles;
+            if (currentAudioFiles != null && !currentAudioFiles.isEmpty()) {
+                audioFiles = currentAudioFiles;
+            } else {
+                audioFiles = new ArrayList<>();
+                fileSystemUtils.collectAudioFilesForMarking(albumRootDir, audioFiles);
+            }
             for (File f : audioFiles) {
                 if (processedLogger == null || !processedLogger.isFileProcessed(f)) {
                     count++;
@@ -1116,12 +1139,8 @@ public class AudioFileProcessorService {
             count = 1;
         }
 
-        // 只缓存足够大的统计值。
-        // 逐首下载场景下，第一首完成时目录里可能只有 1 个文件，
-        // 若把这个“1”永久缓存，后续到达的文件就永远无法把样本要求抬回去。
-        // 小值不缓存（此时文件少，重算代价也低），让它能随文件到达而增长。
-        if (count >= 3) {
-            folderUnprocessedCounts.put(folderPath, count);
+        if (snapshot != null && count >= 3) {
+            folderUnprocessedCounts.put(folderPath, new SnapshotUnprocessedCount(snapshot, count));
         }
         return count;
     }
@@ -1153,13 +1172,132 @@ public class AudioFileProcessorService {
         return candidates;
     }
 
+    /**
+     * 清除指定目录（及其专辑根目录与兄弟碟片子目录）在音频处理器中的运行时状态
+     * （未处理计数缓存、规格规范化计划、目录巡检缓存与快速扫描时长缓存）。
+     */
+    public void clearFolderRuntimeState(String folderPath) {
+        if (folderPath == null || folderPath.isBlank()) {
+            return;
+        }
+        java.util.Set<String> keys = expandFolderKeys(folderPath);
+        for (String key : keys) {
+            clearFolderRuntimeStateSingleKey(key);
+        }
+    }
+
+    /** 仅清除单个已展开路径键对应的运行时状态（供已持有 folderLock 的调用方内部复用）。 */
+    void clearFolderRuntimeStateSingleKey(String key) {
+        if (key == null || key.isBlank()) {
+            return;
+        }
+        folderUnprocessedCounts.remove(key);
+        normalizationCoordinator.cleanupPlan(key);
+        if (fileSystemUtils != null) {
+            fileSystemUtils.invalidateInspection(key);
+        }
+        if (quickScanService != null) {
+            quickScanService.clearFolderCache(key);
+        }
+    }
+
+    /**
+     * 清除指定目录关联的全部文件夹级内存缓存（含待处理队列及临时文件、专辑缓存、封面缓存与运行时状态）。
+     * 在 folderLock 临界区内串行化 pending 清理与缓存重置，严格保持 folderLock -> folderAlbumCache 锁序。
+     */
+    public void clearAllFolderCaches(String folderPath) {
+        if (folderPath == null || folderPath.isBlank()) {
+            return;
+        }
+        java.util.Set<String> keys = expandFolderKeys(folderPath);
+        for (String key : keys) {
+            Runnable invalidate = () -> {
+                if (albumBatchProcessor != null) {
+                    albumBatchProcessor.discardPendingFiles(key);
+                }
+                if (folderAlbumCache != null) {
+                    folderAlbumCache.clearFolderCache(key);
+                }
+                if (coverArtService != null) {
+                    coverArtService.clearFolderCache(key);
+                }
+                clearFolderRuntimeStateSingleKey(key);
+            };
+            if (folderAlbumCache != null) {
+                synchronized (folderAlbumCache.folderLock(key)) {
+                    invalidate.run();
+                }
+            } else {
+                invalidate.run();
+            }
+        }
+    }
+
+    private java.util.Set<String> expandFolderKeys(String folderPath) {
+        java.util.Set<String> keys = new java.util.LinkedHashSet<>();
+        File dir = new File(folderPath);
+        java.nio.file.Path monitorRoot = null;
+        if (config != null && config.getMonitorDirectory() != null && !config.getMonitorDirectory().isBlank()) {
+            File mDir = new File(config.getMonitorDirectory().trim());
+            try {
+                monitorRoot = mDir.getCanonicalFile().toPath();
+            } catch (java.io.IOException e) {
+                monitorRoot = mDir.toPath().toAbsolutePath().normalize();
+            }
+        }
+        addFolderKeyVariants(keys, folderPath, dir, monitorRoot);
+        File albumRoot = FileSystemUtils.resolveAlbumRootForFolder(
+            dir, config == null ? null : config.getMonitorDirectory());
+        if (albumRoot != null && !isSamePath(albumRoot, monitorRoot)) {
+            addFolderKeyVariants(keys, null, albumRoot, monitorRoot);
+            if (albumRoot.isDirectory()) {
+                File[] children = albumRoot.listFiles();
+                if (children != null) {
+                    for (File child : children) {
+                        if (child.isDirectory() && FileSystemUtils.isDiscFolderName(child.getName())) {
+                            addFolderKeyVariants(keys, null, child, monitorRoot);
+                        }
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    private static void addFolderKeyVariants(java.util.Set<String> keys, String raw, File dir, java.nio.file.Path monitorRoot) {
+        if (dir == null || isSamePath(dir, monitorRoot)) {
+            return;
+        }
+        if (raw != null && !raw.isBlank()) {
+            keys.add(raw);
+        }
+        keys.add(dir.getAbsolutePath());
+        try {
+            keys.add(dir.getCanonicalPath());
+        } catch (java.io.IOException ignored) {
+        }
+    }
+
+    private static boolean isSamePath(File dir, java.nio.file.Path target) {
+        if (dir == null || target == null) {
+            return false;
+        }
+        try {
+            return dir.getCanonicalFile().toPath().equals(target);
+        } catch (java.io.IOException e) {
+            return dir.toPath().toAbsolutePath().normalize().equals(target);
+        }
+    }
+
     private void cleanupFolderNormalizationPlan(String folderPath) {
         normalizationCoordinator.cleanupPlan(folderPath);
     }
 
     private FolderNormalizationCoordinator.Plan getOrPrepareNormalizationPlan(
-            File originalAudioFile, File albumRootDir, boolean isLooseFileInMonitorRoot) {
-        return normalizationCoordinator.getOrPreparePlan(originalAudioFile, albumRootDir, isLooseFileInMonitorRoot);
+            File originalAudioFile, File albumRootDir, boolean isLooseFileInMonitorRoot,
+            FileSystemUtils.FolderAudioSnapshot snapshot, List<File> currentAudioFiles) {
+        return normalizationCoordinator.getOrPreparePlan(
+            originalAudioFile, albumRootDir, isLooseFileInMonitorRoot, snapshot, currentAudioFiles);
     }
 }
 

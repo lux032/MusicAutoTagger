@@ -36,8 +36,19 @@ public class QuickScanService {
     private final AudioFingerprintService fingerprintService;
     private final com.lux032.musicautotagger.util.FileSystemUtils fileSystemUtils;
     
-    // 文件夹时长序列缓存: 文件夹路径 -> 时长序列
-    private final Map<String, List<Integer>> folderDurationCache = new java.util.concurrent.ConcurrentHashMap<>();
+    // 文件夹时长序列缓存: 文件夹规范路径 -> 快照绑定的时长序列
+    private final Map<String, CachedDurations> folderDurationCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class CachedDurations {
+        final com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot snapshot;
+        final List<Integer> durations;
+
+        CachedDurations(com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot snapshot,
+                        List<Integer> durations) {
+            this.snapshot = snapshot;
+            this.durations = durations;
+        }
+    }
     
     // 文件夹名称解析正则表达式
     // 支持格式: "Artist - Album (Year)", "Artist - Album", "Album (Year)", "Album"
@@ -85,6 +96,26 @@ public class QuickScanService {
      */
     public QuickScanResult quickScan(File audioFile, int musicFilesInFolder,
                                      boolean musicFilesCountReliable, List<Integer> folderDurations) {
+        return quickScan(audioFile, musicFilesInFolder, musicFilesCountReliable, folderDurations, null);
+    }
+
+    /**
+     * @param folderSnapshot 当前目录的音频快照，用于防止复用陈旧的目录时长缓存
+     */
+    public QuickScanResult quickScan(File audioFile, int musicFilesInFolder,
+                                     boolean musicFilesCountReliable, List<Integer> folderDurations,
+                                     com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot folderSnapshot) {
+        return quickScan(audioFile, musicFilesInFolder, musicFilesCountReliable, folderDurations, folderSnapshot, null);
+    }
+
+    /**
+     * @param folderSnapshot      当前目录的音频快照，用于防止复用陈旧的目录时长缓存
+     * @param inspectedAudioFiles 与 folderSnapshot 同步采集的音频文件列表（非空时直接基于该集合提取时长，避免二次扫盘产生口径分裂）
+     */
+    public QuickScanResult quickScan(File audioFile, int musicFilesInFolder,
+                                     boolean musicFilesCountReliable, List<Integer> folderDurations,
+                                     com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot folderSnapshot,
+                                     List<File> inspectedAudioFiles) {
         log.info("========================================");
         log.info("开始第一级快速扫描: {}", audioFile.getName());
         log.info("========================================");
@@ -115,9 +146,9 @@ public class QuickScanService {
             // 3. 提取文件夹时长序列（如有预提取则直接使用）
             List<Integer> durationsToUse = folderDurations;
             if (durationsToUse == null || durationsToUse.isEmpty()) {
-                durationsToUse = extractFolderDurations(audioFile.getParentFile());
+                durationsToUse = extractFolderDurations(audioFile.getParentFile(), folderSnapshot, inspectedAudioFiles);
             } else {
-                cacheFolderDurations(audioFile.getParentFile(), durationsToUse);
+                cacheFolderDurations(audioFile.getParentFile(), durationsToUse, folderSnapshot);
             }
             
             if (durationsToUse == null || durationsToUse.isEmpty()) {
@@ -158,7 +189,8 @@ public class QuickScanService {
         }
     }
 
-    private void cacheFolderDurations(File folder, List<Integer> durations) {
+    private void cacheFolderDurations(File folder, List<Integer> durations,
+                                      com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot snapshot) {
         if (durations == null || durations.isEmpty()) {
             return;
         }
@@ -170,9 +202,36 @@ public class QuickScanService {
             } catch (java.io.IOException e) {
                 folderPath = albumRootDir.getAbsolutePath();
             }
-            folderDurationCache.put(folderPath, durations);
+            com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot effectiveSnapshot =
+                snapshot != null ? snapshot : fileSystemUtils.captureFolderAudioSnapshot(albumRootDir, false);
+            folderDurationCache.put(folderPath, new CachedDurations(effectiveSnapshot, durations));
         } catch (Exception e) {
             log.debug("缓存时长序列失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 清除指定目录（及其对应专辑根目录）的快速扫描时长序列缓存。
+     * 同时清理原路径、绝对路径与规范路径键，避免路径形态差异导致漏清。
+     */
+    public void clearFolderCache(String folderPath) {
+        if (folderPath == null || folderPath.isBlank()) {
+            return;
+        }
+        folderDurationCache.remove(folderPath);
+        File dir = new File(folderPath);
+        folderDurationCache.remove(dir.getAbsolutePath());
+        try {
+            folderDurationCache.remove(dir.getCanonicalPath());
+        } catch (java.io.IOException ignored) {
+        }
+        File albumRootDir = getAlbumRootDirectory(dir);
+        if (albumRootDir != null) {
+            folderDurationCache.remove(albumRootDir.getAbsolutePath());
+            try {
+                folderDurationCache.remove(albumRootDir.getCanonicalPath());
+            } catch (java.io.IOException ignored) {
+            }
         }
     }
     
@@ -259,7 +318,10 @@ public class QuickScanService {
      *
      * 规则：音频所在目录（Disc/CD 子目录上升一级）为专辑根目录，扫描其自身及碟片子目录下的音频文件
      */
-    private List<Integer> extractFolderDurations(File folder) {
+    private List<Integer> extractFolderDurations(
+            File folder,
+            com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot providedSnapshot,
+            List<File> inspectedAudioFiles) {
         try {
             // 获取专辑根目录
             File albumRootDir = getAlbumRootDirectory(folder);
@@ -272,18 +334,38 @@ public class QuickScanService {
                 folderPath = albumRootDir.getAbsolutePath();
             }
             
-            // 检查缓存
-            List<Integer> cachedDurations = folderDurationCache.get(folderPath);
-            if (cachedDurations != null) {
-                log.debug("使用专辑时长序列缓存: {} ({}首)", albumRootDir.getName(), cachedDurations.size());
-                return cachedDurations;
+            com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot currentSnapshot =
+                providedSnapshot != null ? providedSnapshot : fileSystemUtils.captureFolderAudioSnapshot(albumRootDir, false);
+
+            // 检查缓存：仅当目录音频快照一致时复用，防止文件增删后沿用旧时长序列
+            CachedDurations cached = folderDurationCache.get(folderPath);
+            if (cached != null
+                && cached.durations != null
+                && !cached.durations.isEmpty()
+                && java.util.Objects.equals(cached.snapshot, currentSnapshot)) {
+                log.debug("使用专辑时长序列缓存: {} ({}首)", albumRootDir.getName(), cached.durations.size());
+                return cached.durations;
             }
             
-            // 递归扫描专辑根目录下的所有音频文件
-            log.debug("递归扫描专辑根目录: {}", albumRootDir.getName());
-            List<File> audioFiles = collectAudioFilesRecursively(albumRootDir);
+            List<File> audioFiles;
+            com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot snapshotForCache = currentSnapshot;
+            boolean verifySnapshotAfterExtract = false;
+            if (inspectedAudioFiles != null && !inspectedAudioFiles.isEmpty()) {
+                // 直接沿用巡检阶段与 folderSnapshot 同步采集的文件列表，杜绝二次扫盘导致曲目数与时长序列口径不一致
+                audioFiles = new ArrayList<>(inspectedAudioFiles);
+                AudioFileOrdering.sort(audioFiles);
+            } else {
+                // 兼容未传入 inspectedAudioFiles 的历史调用方：采集快照+受限文件并在提取后校验目录未发生并发变更
+                log.debug("递归扫描专辑根目录: {}", albumRootDir.getName());
+                com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioCapture capture =
+                    fileSystemUtils.captureFolderAudio(albumRootDir, false);
+                audioFiles = new ArrayList<>(capture.getAudioFiles());
+                AudioFileOrdering.sort(audioFiles);
+                snapshotForCache = capture.getSnapshot();
+                verifySnapshotAfterExtract = true;
+            }
             
-            if (audioFiles == null || audioFiles.isEmpty()) {
+            if (audioFiles.isEmpty()) {
                 return null;
             }
             
@@ -293,10 +375,22 @@ public class QuickScanService {
             // 提取时长序列
             List<Integer> durations = fingerprintService.extractDurationSequence(audioFiles);
             
-            // 缓存结果
+            // 缓存结果（与对应目录快照强绑定；未传入 inspectedAudioFiles 时校验扫描期间目录未变化）
             if (durations != null && !durations.isEmpty()) {
-                folderDurationCache.put(folderPath, durations);
-                log.debug("已缓存专辑时长序列: {} ({}首)", albumRootDir.getName(), durations.size());
+                boolean safeToCache = true;
+                if (verifySnapshotAfterExtract) {
+                    com.lux032.musicautotagger.util.FileSystemUtils.FolderAudioSnapshot afterSnapshot =
+                        fileSystemUtils.captureFolderAudioSnapshot(albumRootDir, false);
+                    safeToCache = java.util.Objects.equals(afterSnapshot, snapshotForCache);
+                    if (providedSnapshot != null && !java.util.Objects.equals(providedSnapshot, snapshotForCache)) {
+                        log.debug("快速扫描提取时长期间目录快照已变化（{} -> {} 首），按最新快照缓存结果",
+                            providedSnapshot.getAudioFileCount(), snapshotForCache.getAudioFileCount());
+                    }
+                }
+                if (safeToCache && snapshotForCache != null) {
+                    folderDurationCache.put(folderPath, new CachedDurations(snapshotForCache, durations));
+                    log.debug("已缓存专辑时长序列: {} ({}首)", albumRootDir.getName(), durations.size());
+                }
             }
             
             return durations;

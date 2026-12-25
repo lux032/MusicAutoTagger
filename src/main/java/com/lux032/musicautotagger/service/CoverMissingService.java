@@ -51,6 +51,7 @@ public class CoverMissingService implements AutoCloseable {
     private final ProcessedFileLogger processedLogger;
     private RecoveryService recoveryService;
     private CoverSearchService coverSearchService;
+    private AudioFileProcessorService audioFileProcessorService;
     private final Object[] itemLockStripes = new Object[LOCK_STRIPES];
 
     private Object itemLock(String id) {
@@ -108,6 +109,10 @@ public class CoverMissingService implements AutoCloseable {
 
     public void setCoverSearchService(CoverSearchService coverSearchService) {
         this.coverSearchService = coverSearchService;
+    }
+
+    public void setAudioFileProcessorService(AudioFileProcessorService audioFileProcessorService) {
+        this.audioFileProcessorService = audioFileProcessorService;
     }
 
     public boolean isAiSearchAvailable() {
@@ -220,6 +225,14 @@ public class CoverMissingService implements AutoCloseable {
                     }
                 }
             }
+            if (!isLibrary && meaningful(item.getFolderPath())) {
+                if (albumBatchProcessor != null) {
+                    albumBatchProcessor.discardPendingFiles(item.getFolderPath());
+                }
+                if (folderAlbumCache != null) {
+                    folderAlbumCache.clearFolderCoverMissing(item.getFolderPath());
+                }
+            }
             String effectiveNote = meaningful(note)
                 ? note.trim() : (isLibrary ? "已从缺少封面列表移出" : "人工标记为忽略/不入库");
             reviewQueue.markResolved(item, ReviewItem.Status.REJECTED, effectiveNote);
@@ -249,6 +262,14 @@ public class CoverMissingService implements AutoCloseable {
             }
             item.setStatus(ReviewItem.Status.PENDING_REVIEW);
             item.setResolutionNote(null);
+            if (!isLibrary && meaningful(item.getFolderPath())) {
+                if (folderAlbumCache != null) {
+                    folderAlbumCache.clearFailureHandoff(item.getFolderPath());
+                }
+                if (audioFileProcessorService != null) {
+                    audioFileProcessorService.clearFolderRuntimeState(item.getFolderPath());
+                }
+            }
             reviewQueue.update(item);
             return item;
         }

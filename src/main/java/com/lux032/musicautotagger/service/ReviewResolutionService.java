@@ -40,6 +40,7 @@ public class ReviewResolutionService {
     /** 阶段七 #22：封闭式 LLM 判定（默认关闭，由 llm.album.judge.enabled 控制） */
     private final LlmAlbumJudge llmAlbumJudge;
     private RecoveryService recoveryService;
+    private AudioFileProcessorService audioFileProcessorService;
 
     public ReviewResolutionService(MusicConfig config,
                                    ReviewQueueService reviewQueue,
@@ -63,6 +64,10 @@ public class ReviewResolutionService {
 
     public void setRecoveryService(RecoveryService recoveryService) {
         this.recoveryService = recoveryService;
+    }
+
+    public void setAudioFileProcessorService(AudioFileProcessorService audioFileProcessorService) {
+        this.audioFileProcessorService = audioFileProcessorService;
     }
 
     private Object itemLock(String id) {
@@ -655,6 +660,15 @@ public class ReviewResolutionService {
 
             item.setStatus(ReviewItem.Status.PENDING_REVIEW);
             item.setResolutionNote(null);
+            String folderPath = item.getFolderPath();
+            if (folderPath != null && !folderPath.isBlank()) {
+                if (folderAlbumCache != null) {
+                    folderAlbumCache.clearFailureHandoff(folderPath);
+                }
+                if (audioFileProcessorService != null) {
+                    audioFileProcessorService.clearFolderRuntimeState(folderPath);
+                }
+            }
             reviewQueue.update(item);
 
             log.info("已撤销人工忽略，条目恢复待确认: {} ({} 个文件)", item.getFolderName(), files.size());
