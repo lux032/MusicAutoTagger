@@ -374,4 +374,64 @@ class WebPageFetcherTest {
         assertTrue(WebPageFetcher.extractMbArtistLinkFromUrl(
             "https://musicbrainz.org/artist/" + mbid1 + "/releases", "Aimer", "https://musicbrainz.org").isPresent());
     }
+
+    @Test
+    void extractsModernYoutubeAttributedDescriptionWhenVideoDetailsLacksShortDescription() throws Exception {
+        MusicConfig cfg = newConfig();
+        // 模拟现代 YouTube 未登录 watch 页：多处 videoDetails 均不含 shortDescription，
+        // 真实归属频道与简介同在 videoSecondaryInfoRenderer 对象中
+        String modernYtHtml = "<html><head><title>月に向かって撃て / 星街すいせい(official) - YouTube</title></head><body>"
+            + "<script>var ytInitialData = {\"overlay\":{\"videoDetails\":{\"playerOverlayVideoDetailsRenderer\":{\"title\":{\"simpleText\":\"ignored\"}}}},"
+            + "\"unrelated\":{\"author\":\"Unrelated Channel\"},"
+            + "\"videoSecondaryInfoRenderer\":{\"owner\":{\"videoOwnerRenderer\":{\"title\":{\"runs\":[{\"text\":\"Suisei Channel\"}]}}},"
+            + "\"attributedDescription\":{\"content\":\"Composed by 岩見 陸\\nLyrics by ナナホシ管弦楽団\\nArranged by ナナホシ管弦楽団\"}},"
+            + "\"footer\":{\"videoDetails\":{\"comments\":{}}}};</script></body></html>";
+
+        try (WebPageFetcher fetcher = new WebPageFetcher(cfg, null) {
+            @Override
+            OutboundUrlValidator.ValidatedTarget validatePublicTarget(String url) {
+                try {
+                    return fakePublicTarget(url);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+
+            @Override
+            RawHttpResult executeSingleHop(OutboundUrlValidator.ValidatedTarget target) {
+                return new RawHttpResult(200, "text/html; charset=utf-8", null, modernYtHtml.getBytes(StandardCharsets.UTF_8));
+            }
+        }) {
+            WebPageFetcher.FetchedPage page = fetcher.fetchDirectOnly("https://www.youtube.com/watch?v=DeAD2b1x3tQ", "星街すいせい");
+            assertTrue(page.ok(), "Modern YouTube videoSecondaryInfoRenderer attributedDescription must be extracted cleanly");
+            assertEquals("direct_http", page.method());
+            assertTrue(page.fullTextForVerify().contains("YT_TITLE: 月に向かって撃て / 星街すいせい(official)"));
+            assertTrue(page.fullTextForVerify().contains("YT_CHANNEL: Suisei Channel"));
+            assertFalse(page.fullTextForVerify().contains("Unrelated Channel"));
+            assertTrue(page.fullTextForVerify().contains("Composed by 岩見 陸"));
+            assertTrue(page.fullTextForVerify().contains("Arranged by ナナホシ管弦楽団"));
+        }
+
+        // 独立 attributedDescription（不在 videoSecondaryInfoRenderer 内）绝不可从全局 HTML 拼凑无关 author/ownerChannelName
+        String detachedDescHtml = "<html><head><title>Fan Reupload - YouTube</title></head><body>"
+            + "<script>var other={\"ownerChannelName\":\"Official Artist Channel\"};"
+            + "var d={\"attributedDescription\":{\"content\":\"Composed by 岩見 陸\"}};</script></body></html>";
+        String detached = WebPageFetcher.extractYouTubeDescription(detachedDescHtml);
+        assertNotNull(detached);
+        assertTrue(detached.contains("Composed by 岩見 陸"));
+        assertFalse(detached.contains("YT_CHANNEL:"), "Detached attributedDescription must not fabricate channel ownership");
+
+        // 畸形嵌套/未闭合 videoDetails 必须在累计扫描预算内安全返回 null 且不抛出 StackOverflowError
+        String malformedHtml = "{\"videoDetails\":{\"author\":\"" + "a".repeat(20_000)
+            + "\"videoDetails\":{".repeat(500);
+        assertNull(WebPageFetcher.extractYouTubeDescription(malformedHtml));
+
+        // 同时验证多个 videoDetails 时跳过无 shortDescription 的首个对象并命中第二个有效对象
+        String secondVideoDetailsHtml = "<html><script>var a={\"videoDetails\":{\"playerOverlayVideoDetailsRenderer\":{}}};"
+            + "var b={\"videoDetails\":{\"title\":\"Test MV\",\"author\":\"Test Channel\",\"shortDescription\":\"作曲: Alpha\"}};</script></html>";
+        String extracted = WebPageFetcher.extractYouTubeDescription(secondVideoDetailsHtml);
+        assertNotNull(extracted);
+        assertTrue(extracted.contains("YT_CHANNEL: Test Channel"));
+        assertTrue(extracted.contains("作曲: Alpha"));
+    }
 }

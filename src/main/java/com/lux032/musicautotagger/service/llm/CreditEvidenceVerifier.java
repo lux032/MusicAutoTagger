@@ -8,6 +8,7 @@ import com.lux032.musicautotagger.util.TrackVersionSuffixSupport;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -73,15 +74,17 @@ public final class CreditEvidenceVerifier {
         }
         String title = track.getTitle() == null ? "" : track.getTitle();
         String vType = detail.getVersionType() == null ? "original" : detail.getVersionType().trim().toLowerCase(Locale.ROOT);
-        boolean isInstrumental = isInstrumentalTrack(title, vType);
-        boolean isAltVersion = isAltVersionTrack(title, vType);
+        boolean isInstrumental = isInstrumentalTrack(title, vType, track.getMediumTitle());
+        boolean isAltVersion = isAltVersionTrack(title, vType)
+            || isAltVersionTrack(track.getMediumTitle(), null);
 
+        PoolIndexes poolIndexes = PoolIndexes.build(fetchedPagesByCanon, citationPoolByCanon);
         detail.setLyricists(verifyRole("lyricists", detail.getLyricists(), artistHint, isInstrumental, isAltVersion,
-            fetchedPagesByCanon, citationPoolByCanon, allowNativePoolWithoutBody));
+            fetchedPagesByCanon, citationPoolByCanon, poolIndexes, allowNativePoolWithoutBody));
         detail.setComposers(verifyRole("composers", detail.getComposers(), artistHint, isInstrumental, isAltVersion,
-            fetchedPagesByCanon, citationPoolByCanon, allowNativePoolWithoutBody));
+            fetchedPagesByCanon, citationPoolByCanon, poolIndexes, allowNativePoolWithoutBody));
         detail.setArrangers(verifyRole("arrangers", detail.getArrangers(), artistHint, isInstrumental, isAltVersion,
-            fetchedPagesByCanon, citationPoolByCanon, allowNativePoolWithoutBody));
+            fetchedPagesByCanon, citationPoolByCanon, poolIndexes, allowNativePoolWithoutBody));
 
         applyVerifiedCreditsToTrack(track, applyProbable);
     }
@@ -96,8 +99,9 @@ public final class CreditEvidenceVerifier {
             return;
         }
         String title = track.getTitle() == null ? "" : track.getTitle();
-        boolean isInstrumental = isInstrumentalTrack(title, null);
-        boolean isAltVersion = isAltVersionTrack(title, null);
+        boolean isInstrumental = isInstrumentalTrack(title, null, track.getMediumTitle());
+        boolean isAltVersion = isAltVersionTrack(title, null)
+            || isAltVersionTrack(track.getMediumTitle(), null);
 
         ReviewItem.TrackCreditDetail detail = new ReviewItem.TrackCreditDetail();
         detail.setVersionType(isInstrumental ? "instrumental" : (isAltVersion ? "alternate_arrangement" : "original"));
@@ -257,6 +261,7 @@ public final class CreditEvidenceVerifier {
             boolean isAltVersion,
             Map<String, WebPageFetcher.FetchedPage> fetchedPagesByCanon,
             Map<String, WebSearchClient.Citation> citationPoolByCanon,
+            PoolIndexes poolIndexes,
             boolean allowNativePoolWithoutBody) {
 
         ReviewItem.CreditFieldResult out = new ReviewItem.CreditFieldResult();
@@ -287,7 +292,7 @@ public final class CreditEvidenceVerifier {
 
         // 校验冲突候选：必须具备池内独立 URL 且通过正文/引文人名归属校验，避免单 URL 或无证据假冲突
         List<ReviewItem.CreditConflictCandidate> validConflicts = validateConflictCandidates(
-            raw.getCandidates(), role, fetchedPagesByCanon, citationPoolByCanon, allowNativePoolWithoutBody);
+            raw.getCandidates(), role, fetchedPagesByCanon, citationPoolByCanon, poolIndexes, allowNativePoolWithoutBody);
 
         // 逐条证据核验
         List<ReviewItem.CreditEvidenceItem> keptEvidence = new ArrayList<>();
@@ -305,22 +310,19 @@ public final class CreditEvidenceVerifier {
                 String canon = WebSearchClient.canonicalizeUrl(cleanUrl);
                 if (canon.isEmpty()) continue;
 
-                WebPageFetcher.FetchedPage fetched = fetchedPagesByCanon == null ? null : fetchedPagesByCanon.get(canon);
-                WebSearchClient.Citation citation = citationPoolByCanon == null ? null : citationPoolByCanon.get(canon);
+                // 先在双池解析精确 URL，再按平台实体索引回落（避免失败的精确抓取阻断可用等价页，也避免跨区不同语种页面误拒精确引用）
+                WebPageFetcher.FetchedPage exactFetched = fetchedPagesByCanon == null ? null : fetchedPagesByCanon.get(canon);
+                boolean hasExactFetchedOk = isUsableFetchedPage(exactFetched);
+                WebSearchClient.Citation exactCitation = citationPoolByCanon == null ? null : citationPoolByCanon.get(canon);
+                WebPageFetcher.FetchedPage equivFetched = hasExactFetchedOk ? null : poolIndexes.findOkFetchedByEntity(cleanUrl);
+                WebSearchClient.Citation equivCitation = (exactCitation != null) ? null : poolIndexes.findCitationByEntity(cleanUrl);
 
-                boolean hasFetchedOk = fetched != null && fetched.ok() && fetched.fullTextForVerify() != null
-                    && !fetched.fullTextForVerify().isBlank();
-                boolean hasCitation = citation != null;
-                if (!hasFetchedOk && !hasCitation) {
+                if (!hasExactFetchedOk && exactCitation == null && equivFetched == null && equivCitation == null) {
                     continue;
                 }
 
                 String quote = ev.getQuote() == null ? "" : ev.getQuote().trim();
                 String versionMatch = normalizeVersionMatch(ev.getVersionMatch());
-                // 安全原则：sourceType 一律由服务端基于最终落地 URL 判定，严禁信任模型自报的 source_type
-                String sourceType = hasFetchedOk && fetched.sourceType() != null && !fetched.sourceType().isBlank()
-                    ? fetched.sourceType()
-                    : WebSearchClient.SourceReliability.classifySourceType(cleanUrl, artistHint);
 
                 // 护栏 2：角色防混淆（Remixer/Producer/Mix/Mastering 不得填入 arrangers）
                 if ("arrangers".equals(role) && isRoleConfusedAsArranger(quote)) {
@@ -347,27 +349,43 @@ public final class CreditEvidenceVerifier {
 
                 boolean verifiedFull = false;
                 boolean verifiedWeak = false;
-                if (hasFetchedOk) {
-                    String corpus = fetched.fullTextForVerify();
-                    boolean qOk = quoteFoundInText(quote, corpus);
-                    boolean nOk = names.isEmpty() || allNamesFoundInText(names, corpus);
-                    if (qOk && nOk) {
+                WebPageFetcher.FetchedPage verifiedPage = null;
+                WebSearchClient.Citation verifiedCitation = null;
+
+                if (hasExactFetchedOk) {
+                    String corpus = exactFetched.fullTextForVerify();
+                    if (quoteFoundInText(quote, corpus) && (names.isEmpty() || allNamesFoundInText(names, corpus))) {
                         verifiedFull = true;
+                        verifiedPage = exactFetched;
                     }
-                } else if (hasCitation) {
-                    String snip = citation.getSnippet();
-                    if (snip != null && !snip.isBlank()) {
-                        boolean qOk = quoteFoundInText(quote, snip);
-                        boolean nOk = names.isEmpty() || allNamesFoundInText(names, snip);
-                        if (qOk && nOk) {
-                            verifiedWeak = true;
-                        }
-                    } else if (allowNativePoolWithoutBody && quote.length() >= 3) {
-                        // 原生 /v1/responses 服务端不回传网页原文：仅当未命中本地直连抓取、且引文包含声明人名时生效
-                        if (citation.isOpenedPage()) {
+                } else {
+                    // 无可用精确抓取正文时：若存在可用等价抓取页且其正文验证通过，优先升级为 verifiedFull；
+                    // 若等价页因跨区语种不同未命中原文，绝不反向否决精确命中的 citation。
+                    if (equivFetched != null) {
+                        String corpus = equivFetched.fullTextForVerify();
+                        if (quoteFoundInText(quote, corpus) && (names.isEmpty() || allNamesFoundInText(names, corpus))) {
                             verifiedFull = true;
-                        } else {
-                            verifiedWeak = true;
+                            verifiedPage = equivFetched;
+                        }
+                    }
+                    if (!verifiedFull) {
+                        WebSearchClient.Citation candidateCitation = exactCitation != null ? exactCitation : equivCitation;
+                        if (candidateCitation != null) {
+                            String snip = candidateCitation.getSnippet();
+                            if (snip != null && !snip.isBlank()) {
+                                if (quoteFoundInText(quote, snip) && (names.isEmpty() || allNamesFoundInText(names, snip))) {
+                                    verifiedWeak = true;
+                                    verifiedCitation = candidateCitation;
+                                }
+                            } else if (allowNativePoolWithoutBody && quote.length() >= 3) {
+                                // 原生 /v1/responses 服务端不回传网页原文：仅当未命中本地直连抓取、且引文包含声明人名时生效
+                                if (candidateCitation.isOpenedPage()) {
+                                    verifiedFull = true;
+                                } else {
+                                    verifiedWeak = true;
+                                }
+                                verifiedCitation = candidateCitation;
+                            }
                         }
                     }
                 }
@@ -375,6 +393,17 @@ public final class CreditEvidenceVerifier {
                 if (!verifiedFull && !verifiedWeak) {
                     continue;
                 }
+
+                // 绑定实际通过核验的那条服务端真实来源 URL，并由服务端重算 sourceType（严禁信任模型自报）
+                String effectiveUrl = cleanUrl;
+                if (verifiedPage != null && verifiedPage.url() != null && !verifiedPage.url().isBlank()) {
+                    effectiveUrl = WebSearchClient.stripTrackingParams(verifiedPage.url().trim());
+                } else if (verifiedCitation != null && verifiedCitation.getUrl() != null && !verifiedCitation.getUrl().isBlank()) {
+                    effectiveUrl = WebSearchClient.stripTrackingParams(verifiedCitation.getUrl().trim());
+                }
+                String sourceType = (verifiedPage != null && verifiedPage.sourceType() != null && !verifiedPage.sourceType().isBlank())
+                    ? verifiedPage.sourceType()
+                    : WebSearchClient.SourceReliability.classifySourceType(effectiveUrl, artistHint);
 
                 // 护栏 5：引文 + 完整正文双重 5-gram Jaccard 转载通稿去重
                 boolean syndicated = false;
@@ -386,8 +415,8 @@ public final class CreditEvidenceVerifier {
                         }
                     }
                 }
-                if (!syndicated && hasFetchedOk) {
-                    String sampleBody = truncate(fetched.fullTextForVerify(), FULL_PAGE_SYNDICATION_SAMPLE_CHARS);
+                if (!syndicated && verifiedPage != null) {
+                    String sampleBody = truncate(verifiedPage.fullTextForVerify(), FULL_PAGE_SYNDICATION_SAMPLE_CHARS);
                     for (String prevBody : seenPageBodies) {
                         if (isSyndicatedDuplicate(sampleBody, prevBody)) {
                             syndicated = true;
@@ -403,7 +432,7 @@ public final class CreditEvidenceVerifier {
                 }
 
                 ReviewItem.CreditEvidenceItem item = new ReviewItem.CreditEvidenceItem();
-                item.setUrl(cleanUrl);
+                item.setUrl(effectiveUrl);
                 item.setSourceType(sourceType);
                 item.setQuote(truncate(quote, MAX_QUOTE_CHARS));
                 item.setVersionMatch(versionMatch);
@@ -436,6 +465,9 @@ public final class CreditEvidenceVerifier {
                 ? ReviewItem.CreditStatus.NOT_SEARCHED : ReviewItem.CreditStatus.NOT_FOUND);
             out.setNames(new ArrayList<>());
             out.setEvidence(keptEvidence);
+            if (!keptEvidence.isEmpty() && notes.length() == 0) {
+                appendNote(notes, "检索到相关参考引文，但未产出可直接采纳的该版本创作者名单");
+            }
             out.setNotes(emptyToNull(notes.toString()));
             return out;
         }
@@ -445,7 +477,7 @@ public final class CreditEvidenceVerifier {
             boolean hasExactAuthFull = validFullEvidence.stream()
                 .filter(e -> !e.isSyndicatedDuplicate())
                 .anyMatch(e -> "exact_version".equals(e.getVersionMatch())
-                    && isAuthoritativeEvidence(e, artistHint, fetchedPagesByCanon));
+                    && isAuthoritativeEvidence(e, artistHint, fetchedPagesByCanon, poolIndexes));
             boolean hasExactAny = validFullEvidence.stream().anyMatch(e -> "exact_version".equals(e.getVersionMatch()))
                 || validWeakEvidence.stream().anyMatch(e -> "exact_version".equals(e.getVersionMatch()));
             if (!hasExactAuthFull && !hasExactAny) {
@@ -469,7 +501,7 @@ public final class CreditEvidenceVerifier {
             .filter(e -> !e.isSyndicatedDuplicate()).toList();
         // VERIFIED 必须具备权威来源 + 精确版本（exact_version），绝不接受 unknown 或 original_only 升级为 VERIFIED
         boolean hasExactAuthFull = nonSyndFull.stream().anyMatch(e ->
-            isAuthoritativeEvidence(e, artistHint, fetchedPagesByCanon)
+            isAuthoritativeEvidence(e, artistHint, fetchedPagesByCanon, poolIndexes)
                 && "exact_version".equals(e.getVersionMatch()));
 
         if (hasExactAuthFull) {
@@ -495,21 +527,44 @@ public final class CreditEvidenceVerifier {
 
     private static boolean isAuthoritativeEvidence(ReviewItem.CreditEvidenceItem ev,
                                                    String artistHint,
-                                                   Map<String, WebPageFetcher.FetchedPage> fetchedPagesByCanon) {
+                                                   Map<String, WebPageFetcher.FetchedPage> fetchedPagesByCanon,
+                                                   PoolIndexes poolIndexes) {
         if (ev == null || ev.getSourceType() == null) return false;
         if (HIGH_AUTHORITY_SOURCE_TYPES.contains(ev.getSourceType())) {
             return true;
         }
-        // YouTube 仅在抓取到频道/标题且与艺人名吻合时视为官方权威来源，防止粉丝搬运视频直接 VERIFIED
+        // YouTube 仅在明确解析到归属频道（YT_CHANNEL 行）且与艺人名吻合时视为官方权威来源，
+        // 严禁仅凭视频标题或简介中出现艺人名就把粉丝搬运视频升级为 VERIFIED
         if ("youtube_official".equals(ev.getSourceType()) && artistHint != null && !artistHint.isBlank()) {
             String canon = WebSearchClient.canonicalizeUrl(ev.getUrl());
             WebPageFetcher.FetchedPage p = fetchedPagesByCanon == null ? null : fetchedPagesByCanon.get(canon);
-            if (p != null && p.ok() && p.fullTextForVerify() != null) {
-                String head = p.fullTextForVerify().substring(0, Math.min(300, p.fullTextForVerify().length()));
-                return compactNormalize(head).contains(compactNormalize(artistHint));
+            if (!isUsableFetchedPage(p)) {
+                p = poolIndexes == null ? null : poolIndexes.findOkFetchedByEntity(ev.getUrl());
+            }
+            if (isUsableFetchedPage(p)) {
+                String channel = extractYouTubeChannelLine(p.fullTextForVerify());
+                return channel != null && !channel.isBlank()
+                    && compactNormalize(channel).contains(compactNormalize(artistHint));
             }
         }
         return false;
+    }
+
+    private static String extractYouTubeChannelLine(String fullText) {
+        if (fullText == null || fullText.isBlank()) {
+            return null;
+        }
+        String head = fullText.substring(0, Math.min(600, fullText.length()));
+        for (String line : head.split("\\R")) {
+            if (line.startsWith("YT_CHANNEL:")) {
+                String val = line.substring("YT_CHANNEL:".length()).trim();
+                return val.isEmpty() ? null : val;
+            }
+            if (line.startsWith("YT_DESCRIPTION:")) {
+                break;
+            }
+        }
+        return null;
     }
 
     private static List<ReviewItem.CreditConflictCandidate> validateConflictCandidates(
@@ -517,6 +572,7 @@ public final class CreditEvidenceVerifier {
             String role,
             Map<String, WebPageFetcher.FetchedPage> fetchedPagesByCanon,
             Map<String, WebSearchClient.Citation> citationPoolByCanon,
+            PoolIndexes poolIndexes,
             boolean allowNativePoolWithoutBody) {
         List<ReviewItem.CreditConflictCandidate> valid = new ArrayList<>();
         if (rawCandidates == null || rawCandidates.isEmpty()) {
@@ -524,6 +580,7 @@ public final class CreditEvidenceVerifier {
         }
         Set<String> seenNameKeys = new LinkedHashSet<>();
         Set<String> claimedCanonUrls = new HashSet<>();
+        Set<String> claimedPlatformKeys = new HashSet<>();
         for (ReviewItem.CreditConflictCandidate cand : rawCandidates) {
             if (cand == null) continue;
             List<String> cNames = MetadataUtils.cleanDistinctCreditNames(cand.getNames());
@@ -539,30 +596,58 @@ public final class CreditEvidenceVerifier {
             for (int i = 0; i < rawUrls.size(); i++) {
                 String u = rawUrls.get(i);
                 String canon = WebSearchClient.canonicalizeUrl(u);
-                if (canon.isEmpty() || !isInPool(canon, fetchedPagesByCanon, citationPoolByCanon)) continue;
-                // 同一 URL 不得同时支撑两个互相冲突的候选名单
-                if (claimedCanonUrls.contains(canon)) continue;
+                String pkey = WebSearchClient.platformEntityKey(u);
+                if (canon.isEmpty()) continue;
+                WebPageFetcher.FetchedPage exactFetched = fetchedPagesByCanon == null ? null : fetchedPagesByCanon.get(canon);
+                boolean hasExactFetchedOk = isUsableFetchedPage(exactFetched);
+                WebSearchClient.Citation exactCit = citationPoolByCanon == null ? null : citationPoolByCanon.get(canon);
+                WebPageFetcher.FetchedPage equivFetched = hasExactFetchedOk ? null : poolIndexes.findOkFetchedByEntity(u);
+                WebSearchClient.Citation equivCit = exactCit != null ? null : poolIndexes.findCitationByEntity(u);
+                if (!hasExactFetchedOk && exactCit == null && equivFetched == null && equivCit == null) continue;
+                // 同一 URL 或同一平台实体不得同时支撑两个互相冲突的候选名单
+                if (claimedCanonUrls.contains(canon) || (!pkey.isEmpty() && claimedPlatformKeys.contains(pkey))) continue;
 
                 String q = i < rawQuotes.size() && rawQuotes.get(i) != null ? rawQuotes.get(i).trim() : "";
                 if ("arrangers".equals(role) && isRoleConfusedAsArranger(q)) continue;
 
-                WebPageFetcher.FetchedPage fetched = fetchedPagesByCanon == null ? null : fetchedPagesByCanon.get(canon);
-                WebSearchClient.Citation cit = citationPoolByCanon == null ? null : citationPoolByCanon.get(canon);
                 boolean attested = false;
-                if (fetched != null && fetched.ok() && fetched.fullTextForVerify() != null) {
-                    boolean nOk = allNamesFoundInText(cNames, fetched.fullTextForVerify());
-                    boolean qOk = q.isEmpty() || (allNamesFoundInText(cNames, q) && quoteFoundInText(q, fetched.fullTextForVerify()));
-                    attested = nOk && qOk;
-                } else if (cit != null) {
-                    if (cit.getSnippet() != null && !cit.getSnippet().isBlank()) {
-                        attested = allNamesFoundInText(cNames, cit.getSnippet());
-                    } else if (allowNativePoolWithoutBody) {
-                        attested = q.length() >= 3 && allNamesFoundInText(cNames, q);
+                String realUrl = u;
+                if (hasExactFetchedOk) {
+                    boolean nOk = allNamesFoundInText(cNames, exactFetched.fullTextForVerify());
+                    boolean qOk = q.isEmpty() || (allNamesFoundInText(cNames, q) && quoteFoundInText(q, exactFetched.fullTextForVerify()));
+                    if (nOk && qOk) {
+                        attested = true;
+                        if (exactFetched.url() != null && !exactFetched.url().isBlank()) realUrl = exactFetched.url();
+                    }
+                } else {
+                    if (equivFetched != null) {
+                        boolean nOk = allNamesFoundInText(cNames, equivFetched.fullTextForVerify());
+                        boolean qOk = q.isEmpty() || (allNamesFoundInText(cNames, q) && quoteFoundInText(q, equivFetched.fullTextForVerify()));
+                        if (nOk && qOk) {
+                            attested = true;
+                            if (equivFetched.url() != null && !equivFetched.url().isBlank()) realUrl = equivFetched.url();
+                        }
+                    }
+                    if (!attested) {
+                        WebSearchClient.Citation cit = exactCit != null ? exactCit : equivCit;
+                        if (cit != null) {
+                            if (cit.getSnippet() != null && !cit.getSnippet().isBlank()) {
+                                attested = allNamesFoundInText(cNames, cit.getSnippet());
+                            } else if (allowNativePoolWithoutBody) {
+                                attested = q.length() >= 3 && allNamesFoundInText(cNames, q);
+                            }
+                            if (attested && cit.getUrl() != null && !cit.getUrl().isBlank()) {
+                                realUrl = cit.getUrl();
+                            }
+                        }
                     }
                 }
                 if (attested) {
                     claimedCanonUrls.add(canon);
-                    validUrls.add(WebSearchClient.stripTrackingParams(u));
+                    if (!pkey.isEmpty()) {
+                        claimedPlatformKeys.add(pkey);
+                    }
+                    validUrls.add(WebSearchClient.stripTrackingParams(realUrl));
                     if (!q.isEmpty()) {
                         validQuotes.add(truncate(q, MAX_QUOTE_CHARS));
                     }
@@ -580,9 +665,28 @@ public final class CreditEvidenceVerifier {
     }
 
     public static boolean isInstrumentalTrack(String title, String versionType) {
+        return isInstrumentalTrack(title, versionType, null);
+    }
+
+    public static boolean isInstrumentalTrack(String title, String versionType, String mediumTitle) {
         return "instrumental".equalsIgnoreCase(versionType)
             || "karaoke".equalsIgnoreCase(versionType)
-            || TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(title);
+            || TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(title)
+            || isInstrumentalMediumTitle(mediumTitle);
+    }
+
+    private static boolean isInstrumentalMediumTitle(String mediumTitle) {
+        if (mediumTitle == null || mediumTitle.isBlank()) {
+            return false;
+        }
+        if (TrackVersionSuffixSupport.isInstrumentalOrKaraokeTitle(mediumTitle)) {
+            return true;
+        }
+        String norm = Normalizer.normalize(mediumTitle, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+        return norm.matches(".*(?<![a-z0-9])(instrumental|off\\s*vocal|karaoke)(?![a-z0-9]).*")
+            || norm.contains("伴奏")
+            || norm.contains("インスト")
+            || norm.contains("カラオケ");
     }
 
     public static boolean isAltVersionTrack(String title, String versionType) {
@@ -714,12 +818,72 @@ public final class CreditEvidenceVerifier {
         return String.join("|", norm);
     }
 
-    private static boolean isInPool(String canon,
-                                    Map<String, WebPageFetcher.FetchedPage> fetched,
-                                    Map<String, WebSearchClient.Citation> citations) {
-        if (canon == null || canon.isEmpty()) return false;
-        if (fetched != null && fetched.containsKey(canon) && fetched.get(canon).ok()) return true;
-        return citations != null && citations.containsKey(canon);
+    private static boolean isUsableFetchedPage(WebPageFetcher.FetchedPage p) {
+        return p != null && p.ok() && p.fullTextForVerify() != null && !p.fullTextForVerify().isBlank();
+    }
+
+    /** 每次 verifyTrack 一次性构建的平台实体二级索引，避免逐条证据全池扫描引发二次方开销。 */
+    private static final class PoolIndexes {
+        private final Map<String, WebPageFetcher.FetchedPage> okFetchedByEntity;
+        private final Map<String, WebSearchClient.Citation> bestCitationByEntity;
+
+        private PoolIndexes(Map<String, WebPageFetcher.FetchedPage> okFetchedByEntity,
+                            Map<String, WebSearchClient.Citation> bestCitationByEntity) {
+            this.okFetchedByEntity = okFetchedByEntity;
+            this.bestCitationByEntity = bestCitationByEntity;
+        }
+
+        static PoolIndexes build(Map<String, WebPageFetcher.FetchedPage> fetchedPagesByCanon,
+                                 Map<String, WebSearchClient.Citation> citationPoolByCanon) {
+            Map<String, WebPageFetcher.FetchedPage> okMap = new HashMap<>();
+            if (fetchedPagesByCanon != null) {
+                for (WebPageFetcher.FetchedPage p : fetchedPagesByCanon.values()) {
+                    if (!isUsableFetchedPage(p)) continue;
+                    String pkey = WebSearchClient.platformEntityKey(p.url());
+                    if (!pkey.isEmpty()) {
+                        okMap.putIfAbsent(pkey, p);
+                    }
+                }
+            }
+            Map<String, WebSearchClient.Citation> citMap = new HashMap<>();
+            if (citationPoolByCanon != null) {
+                for (WebSearchClient.Citation c : citationPoolByCanon.values()) {
+                    if (c == null || c.getUrl() == null || c.getUrl().isBlank()) continue;
+                    String pkey = WebSearchClient.platformEntityKey(c.getUrl());
+                    if (pkey.isEmpty()) continue;
+                    WebSearchClient.Citation prev = citMap.get(pkey);
+                    if (prev == null || isBetterCitation(c, prev)) {
+                        citMap.put(pkey, c);
+                    }
+                }
+            }
+            return new PoolIndexes(okMap, citMap);
+        }
+
+        WebPageFetcher.FetchedPage findOkFetchedByEntity(String rawUrl) {
+            if (okFetchedByEntity.isEmpty()) return null;
+            String pkey = WebSearchClient.platformEntityKey(rawUrl);
+            return pkey.isEmpty() ? null : okFetchedByEntity.get(pkey);
+        }
+
+        WebSearchClient.Citation findCitationByEntity(String rawUrl) {
+            if (bestCitationByEntity.isEmpty()) return null;
+            String pkey = WebSearchClient.platformEntityKey(rawUrl);
+            return pkey.isEmpty() ? null : bestCitationByEntity.get(pkey);
+        }
+
+        private static boolean isBetterCitation(WebSearchClient.Citation candidate, WebSearchClient.Citation current) {
+            if (candidate.isOpenedPage() != current.isOpenedPage()) {
+                return candidate.isOpenedPage();
+            }
+            return reliabilityRank(candidate.getReliability()) > reliabilityRank(current.getReliability());
+        }
+
+        private static int reliabilityRank(String rel) {
+            if ("HIGH".equals(rel)) return 3;
+            if ("MEDIUM".equals(rel)) return 2;
+            return 1;
+        }
     }
 
     private static String normalizeVersionMatch(String vm) {
@@ -785,7 +949,7 @@ public final class CreditEvidenceVerifier {
         JsonObject o = parent.getAsJsonObject(key);
         ReviewItem.CreditFieldResult res = new ReviewItem.CreditFieldResult();
         res.setStatus(parseStatus(jsonStr(o, "status")));
-        res.setNames(new ArrayList<>(MetadataUtils.cleanDistinctCreditNames(jsonStrList(o, "names"))));
+        res.setNames(new ArrayList<>(MetadataUtils.cleanDistinctCreditNames(jsonStrListOrSingle(o, "names"))));
         res.setNotes(emptyToNull(jsonStr(o, "notes")));
 
         List<ReviewItem.CreditEvidenceItem> evs = new ArrayList<>();
@@ -840,6 +1004,16 @@ public final class CreditEvidenceVerifier {
 
     private static String jsonStr(JsonObject o, String key) {
         return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : null;
+    }
+
+    private static List<String> jsonStrListOrSingle(JsonObject o, String key) {
+        if (o == null || !o.has(key)) return List.of();
+        JsonElement raw = o.get(key);
+        if (raw != null && raw.isJsonPrimitive() && raw.getAsJsonPrimitive().isString()) {
+            String v = raw.getAsString().trim();
+            return v.isEmpty() ? List.of() : List.of(v);
+        }
+        return jsonStrList(o, key);
     }
 
     private static List<String> jsonStrList(JsonObject o, String key) {

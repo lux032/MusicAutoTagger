@@ -42,10 +42,30 @@ import java.util.UUID;
 public class OnlineIdentificationService implements AutoCloseable {
     private static final String SYSTEM = "You are a music release research assistant with web search. "
         + "Use current web sources. Return ONLY one JSON object. Never invent MusicBrainz IDs or unsupported fields. "
-        + "A formal candidate needs one HIGH reliability source, or two independent MEDIUM sources. LOW sources are clues only. "
-        + "Include at most five candidates. Preserve verbatim source URLs and provide track-level credit evidence when available.";
+        + "A formal candidate needs one HIGH reliability source (e.g. MusicBrainz, Discogs, VGMdb, VocaDB, Apple Music, Spotify, Bandcamp, OTOTOY, Mora, Recochoku, LinkCore, Qobuz, Tidal, Deezer, or official record label sites such as Sony Music/Avex/Lantis/Universal Music/Hololive), "
+        + "or two independent MEDIUM sources (e.g. Wikipedia, Amazon, Tower/HMV/CDJapan, Oricon, Natalie, PR TIMES, Real Sound, Skream!, USEN encore, LisAni!, Billboard Japan, Uta-Net, UtaTen, Genius). "
+        + "LOW sources are clues only. Always copy verbatim URLs of actually searched/opened HIGH or MEDIUM pages into candidate.source_urls. "
+        + "Include at most five candidates and provide track-level credit evidence when available.";
+
+    private static final String NATIVE_CREDITS_SYSTEM =
+        "You are a forensic music credits researcher with web search. "
+        + "Your ONLY task is to find verified track-level lyricists, composers, and arrangers for the given confirmed release and tracks. "
+        + "Return ONLY one JSON object matching the requested schema. Never invent MusicBrainz IDs, URLs, quotes, or credits from memory.\n"
+        + "STRICT RULES:\n"
+        + "1. NEVER infer or assume the performing vocalist/artist/album_artist wrote the track unless explicitly credited in a retrieved source.\n"
+        + "2. NEVER apply album-level staff/producers to individual tracks unless explicitly credited per track (otherwise mark album_level_only or leave empty).\n"
+        + "3. For Instrumental / Off Vocal / Karaoke tracks, lyricists MUST be [] with status='not_found'.\n"
+        + "4. LIVE / ACOUSTIC / UNPLUGGED / COVER / BONUS-DISC tracks (including bonus discs titled Live / Acoustic / Unplugged): "
+        + "composers and lyricists belong to the underlying song Work — you MUST search each song individually using the track's own artist + title and populate composers.names and lyricists.names from authoritative original-song sources with version_match='original_only' and status='probable' "
+        + "(NEVER leave names=[] while attaching valid original-song evidence!). "
+        + "For arrangers ONLY on Live/Acoustic/Remix/Alternate versions, NEVER inherit the original studio arranger; populate arrangers ONLY if that exact version explicitly credits an arranger (version_match='exact_version').\n"
+        + "5. NEVER put Remixer, Producer, Mixing, or Mastering engineer into arrangers; mention them in notes instead.\n"
+        + "6. LANGUAGE & QUOTE ALIGNMENT: Prefer primary sources in the preferred naming region's language (e.g., official JP artist/label sites, YouTube JP descriptions, Uta-Net, UtaTen, Wikipedia JP, Natalie, OTOTOY) so names and verbatim quotes use the same script. "
+        + "Every name in names[] MUST literally appear in evidence[].quote; if only an English/romanized source is available, keep that exact attested spelling in names[] so deterministic verification succeeds.\n"
+        + "7. Copy every evidence[].url verbatim from pages actually searched/opened in this call, with a concise verbatim excerpt (<=200 chars) containing the credited name(s).";
 
     private static final int MAX_NATIVE_DIRECT_VERIFY_PAGES = 6;
+    private static final int NATIVE_CREDITS_BATCH_SIZE = 4;
 
     private final MusicConfig config;
     // 两个实现都在启动时建好（构造开销只是持有 config 与一个 HttpClient），
@@ -199,23 +219,295 @@ public class OnlineIdentificationService implements AutoCloseable {
             }
             interrupted = summary.interrupted();
         } else {
-            checkInterrupted();
-            if (progress != null) {
-                progress.onProgress("CREDITS_ALBUM_SEARCH", 1, 1, 0, candidate.getTitle());
-            }
-            String creditPrompt = buildNativeCreditsFollowUpPrompt(candidate, mbExistingByPath, localHintsByPath);
-            WebSearchClient.SearchResponse creditResp = client.search(SYSTEM, creditPrompt,
-                bridgeNativeCreditsProgress(progress));
-            checkInterrupted();
-            addCitationsToPool(citationPool, creditResp.getCitations());
-            if (progress != null) {
-                progress.onProgress("CREDITS_VERIFYING", 1, 1, citationPool.size(), candidate.getTitle());
-            }
-            applyNativeCreditsFollowUp(candidate, creditResp, citationPool, fetchedPages);
+            interrupted = runNativeCreditsEnrichmentLoop(
+                client, candidate, mbExistingByPath, localHintsByPath,
+                citationPool, fetchedPages, progress, null);
         }
         // 确定性缺失角色掩码：剥离 MB 远端已有角色及伴奏曲目的作词角色，防止任何路径将跳过角色混入工作台或 MBID 解析
         applyAllowedRoleMask(candidate, mbExistingByPath);
         return new KnownReleaseCreditsResult(fetchedPages, citationPool, interrupted, client.name());
+    }
+
+    /**
+     * Native 模式幕后人员补全编排：
+     * <ul>
+     *   <li>首轮：使用专用 {@link #NATIVE_CREDITS_SYSTEM} 与动态输出 token 上限执行整专定向检索；</li>
+     *   <li>补漏轮：若仍有曲目缺失适用角色（排除 MB 已有、伴奏作词、特殊版本编曲），
+     *       在 {@code maxFollowUpRounds} 与 {@code maxSearchCalls} 双上限内按每批最多 4 首切分，
+     *       针对缺失曲目按「单曲艺人 + 曲名」执行聚焦补搜，按只增不降策略合并结果；</li>
+     *   <li>满足即早停、零进展轮早停，且每批前严格响应 {@link Thread#isInterrupted()} 并保留已完成轮次的成果。</li>
+     * </ul>
+     */
+    private boolean runNativeCreditsEnrichmentLoop(
+            WebSearchClient client,
+            ReviewItem.OnlineCandidate candidate,
+            Map<String, MusicMetadata> mbExistingByPath,
+            Map<String, MusicMetadata> localHintsByPath,
+            Map<String, WebSearchClient.Citation> citationPool,
+            Map<String, WebPageFetcher.FetchedPage> fetchedPages,
+            WebSearchClient.ProgressListener progress,
+            java.util.function.Consumer<WebSearchClient.SearchResponse> responseObserver) throws Exception {
+        boolean applyProbable = config == null || config.isOnlineCreditsApplyProbable();
+        List<ReviewItem.OnlineTrack> initialTargets = selectNativeCreditTargetTracks(candidate);
+        if (initialTargets.isEmpty()) {
+            return false;
+        }
+        Map<String, MusicMetadata> safeMbBase = mbExistingByPath == null ? Map.of() : mbExistingByPath;
+        Map<String, MusicMetadata> safeHints = localHintsByPath == null ? Map.of() : localHintsByPath;
+        Set<String> attemptedDirectFetchCanon = new HashSet<>();
+        if (fetchedPages != null) {
+            attemptedDirectFetchCanon.addAll(fetchedPages.keySet());
+        }
+
+        int maxFollowUpRounds = config == null ? 2 : Math.max(0, config.getOnlineCreditsMaxFollowUpRounds());
+        int maxSearchCalls = config == null ? 6 : Math.max(2, config.getOnlineCreditsMaxSearchCalls());
+        int searchCalls = 0;
+
+        // Round 0: 整专首轮（与后续补漏轮共享同一取消契约，仅在完整核验通过后才原子提交并触发 observer）
+        try {
+            checkInterrupted();
+            if (progress != null) {
+                progress.onProgress("CREDITS_ALBUM_SEARCH", 1, 1, citationPool.size(), candidate.getTitle());
+            }
+            String round0Prompt = buildNativeCreditsFollowUpPrompt(
+                candidate, initialTargets, safeMbBase, safeHints, false);
+            searchCalls++;
+            WebSearchClient.SearchResponse round0Resp = client.search(
+                NATIVE_CREDITS_SYSTEM, round0Prompt,
+                bridgeNativeCreditsProgress(progress),
+                computeNativeCreditsMaxTokens(initialTargets.size()));
+            checkInterrupted();
+            addCitationsToPool(citationPool, round0Resp.getCitations());
+            if (progress != null) {
+                progress.onProgress("CREDITS_VERIFYING", 1, 1 + maxFollowUpRounds, citationPool.size(), candidate.getTitle());
+            }
+            applyNativeCreditsFollowUp(
+                candidate, initialTargets, round0Resp, citationPool, fetchedPages, attemptedDirectFetchCanon);
+            checkInterrupted();
+            if (responseObserver != null) {
+                responseObserver.accept(round0Resp);
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return true;
+        } catch (LlmClient.LlmException e) {
+            if (Thread.currentThread().isInterrupted() || "interrupted".equals(e.getMessage())) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
+            throw e;
+        }
+
+        // Round 1..maxFollowUpRounds: 剩余缺失曲目按批聚焦补漏
+        for (int round = 1; round <= maxFollowUpRounds && searchCalls < maxSearchCalls; round++) {
+            List<ReviewItem.OnlineTrack> remaining = collectRemainingNativeCreditTracks(
+                initialTargets, safeMbBase, applyProbable);
+            if (remaining.isEmpty()) {
+                log.debug("Native 幕后人员补全已满足全部适用角色，第 {} 轮前提前早停: {}", round, candidate.getTitle());
+                break;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return true;
+            }
+            NativeProgressSnapshot beforeSnap = snapshotApplicableProgress(initialTargets, safeMbBase, applyProbable);
+            int totalBatches = (remaining.size() + NATIVE_CREDITS_BATCH_SIZE - 1) / NATIVE_CREDITS_BATCH_SIZE;
+            boolean roundInterrupted = false;
+            boolean hadBatchFailure = false;
+            for (int b = 0; b < totalBatches && searchCalls < maxSearchCalls; b++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    roundInterrupted = true;
+                    break;
+                }
+                int from = b * NATIVE_CREDITS_BATCH_SIZE;
+                int to = Math.min(remaining.size(), from + NATIVE_CREDITS_BATCH_SIZE);
+                List<ReviewItem.OnlineTrack> batch = remaining.subList(from, to);
+                String batchDetail = formatBatchDetail(batch);
+                if (progress != null) {
+                    progress.onProgress("CREDITS_GAP_FILL", b + 1, totalBatches, citationPool.size(), batchDetail);
+                }
+                String batchPrompt = buildNativeCreditsFollowUpPrompt(
+                    candidate, batch, safeMbBase, safeHints, true);
+                searchCalls++;
+                try {
+                    WebSearchClient.SearchResponse batchResp = client.search(
+                        NATIVE_CREDITS_SYSTEM, batchPrompt,
+                        bridgeNativeCreditsProgress(progress),
+                        computeNativeCreditsMaxTokens(batch.size()));
+                    if (Thread.currentThread().isInterrupted()) {
+                        roundInterrupted = true;
+                        break;
+                    }
+                    addCitationsToPool(citationPool, batchResp.getCitations());
+                    if (progress != null) {
+                        progress.onProgress("CREDITS_VERIFYING", round + 1, 1 + maxFollowUpRounds,
+                            citationPool.size(), batchDetail);
+                    }
+                    applyNativeCreditsFollowUp(
+                        candidate, batch, batchResp, citationPool, fetchedPages, attemptedDirectFetchCanon);
+                    if (Thread.currentThread().isInterrupted()) {
+                        roundInterrupted = true;
+                        break;
+                    }
+                    if (responseObserver != null) {
+                        responseObserver.accept(batchResp);
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return true;
+                } catch (LlmClient.LlmException e) {
+                    if (Thread.currentThread().isInterrupted() || "interrupted".equals(e.getMessage())) {
+                        Thread.currentThread().interrupt();
+                        return true;
+                    }
+                    hadBatchFailure = true;
+                    log.warn("Native 幕后人员补漏批次失败（保留已完成结果，round={}, batch={}/{}）: {}",
+                        round, b + 1, totalBatches, e.getMessage());
+                }
+            }
+            if (roundInterrupted || Thread.currentThread().isInterrupted()) {
+                return true;
+            }
+            NativeProgressSnapshot afterSnap = snapshotApplicableProgress(initialTargets, safeMbBase, applyProbable);
+            boolean madeProgress = afterSnap.missingRoles() < beforeSnap.missingRoles()
+                || afterSnap.populatedRoles() > beforeSnap.populatedRoles();
+            if (!madeProgress && !hadBatchFailure) {
+                log.debug("Native 幕后人员补漏第 {} 轮无新增适用核验角色，提前结束: {}", round, candidate.getTitle());
+                break;
+            }
+        }
+        return Thread.currentThread().isInterrupted();
+    }
+
+    private record NativeProgressSnapshot(int missingRoles, int populatedRoles) {}
+
+    private static NativeProgressSnapshot snapshotApplicableProgress(
+            List<ReviewItem.OnlineTrack> tracks,
+            Map<String, MusicMetadata> mbExistingByPath,
+            boolean applyProbable) {
+        int missingTotal = 0;
+        int populatedTotal = 0;
+        for (ReviewItem.OnlineTrack t : tracks) {
+            if (t == null) continue;
+            MusicMetadata base = (mbExistingByPath != null && t.getMatchedFilePath() != null)
+                ? mbExistingByPath.get(t.getMatchedFilePath()) : null;
+            ReviewItem.TrackCreditDetail d = t.getCreditDetail();
+            String vt = d != null && d.getVersionType() != null ? d.getVersionType() : "original";
+            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), vt, t.getMediumTitle());
+            boolean alt = CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), vt)
+                || CreditEvidenceVerifier.isAltVersionTrack(t.getMediumTitle(), null);
+
+            missingTotal += missingRequiredRolesForTrack(t, mbExistingByPath, applyProbable).size();
+            if (!hasMetadataRole(base, "composers") && hasPopulatedRole(d == null ? null : d.getComposers(), applyProbable)) {
+                populatedTotal++;
+            }
+            if (!inst && !hasMetadataRole(base, "lyricists") && hasPopulatedRole(d == null ? null : d.getLyricists(), applyProbable)) {
+                populatedTotal++;
+            }
+            if (!alt && !hasMetadataRole(base, "arrangers") && hasPopulatedRole(d == null ? null : d.getArrangers(), applyProbable)) {
+                populatedTotal++;
+            }
+        }
+        return new NativeProgressSnapshot(missingTotal, populatedTotal);
+    }
+
+    private static boolean hasPopulatedRole(ReviewItem.CreditFieldResult field, boolean applyProbable) {
+        if (field == null || field.getStatus() == null) return false;
+        return switch (field.getStatus()) {
+            case VERIFIED -> field.getNames() != null && !field.getNames().isEmpty();
+            case PROBABLE -> applyProbable && field.getNames() != null && !field.getNames().isEmpty();
+            case CONFLICT -> field.getCandidates() != null && !field.getCandidates().isEmpty();
+            default -> false;
+        };
+    }
+
+    private static List<ReviewItem.OnlineTrack> selectNativeCreditTargetTracks(ReviewItem.OnlineCandidate candidate) {
+        if (candidate == null || candidate.getTracks() == null) return List.of();
+        List<ReviewItem.OnlineTrack> matched = candidate.getTracks().stream()
+            .filter(t -> t != null && t.getMatchedFilePath() != null
+                && t.getMatchConfidence() >= OnlineTrackMatcher.MIN_CONFIDENCE)
+            .toList();
+        if (!matched.isEmpty()) {
+            return matched;
+        }
+        return candidate.getTracks().stream().filter(t -> t != null).toList();
+    }
+
+    private static List<ReviewItem.OnlineTrack> collectRemainingNativeCreditTracks(
+            List<ReviewItem.OnlineTrack> tracks,
+            Map<String, MusicMetadata> mbExistingByPath,
+            boolean applyProbable) {
+        List<ReviewItem.OnlineTrack> remaining = new ArrayList<>();
+        for (ReviewItem.OnlineTrack t : tracks) {
+            if (t == null) continue;
+            if (!missingRequiredRolesForTrack(t, mbExistingByPath, applyProbable).isEmpty()) {
+                remaining.add(t);
+            }
+        }
+        return remaining;
+    }
+
+    private static List<String> missingRequiredRolesForTrack(
+            ReviewItem.OnlineTrack t,
+            Map<String, MusicMetadata> mbExistingByPath,
+            boolean applyProbable) {
+        MusicMetadata base = (mbExistingByPath != null && t.getMatchedFilePath() != null)
+            ? mbExistingByPath.get(t.getMatchedFilePath()) : null;
+        ReviewItem.TrackCreditDetail d = t.getCreditDetail();
+        String vt = d != null && d.getVersionType() != null ? d.getVersionType() : "original";
+        boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), vt, t.getMediumTitle());
+        boolean alt = CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), vt)
+            || CreditEvidenceVerifier.isAltVersionTrack(t.getMediumTitle(), null);
+
+        // 与 Tavily TrackCreditEnrichmentService.allApplicableSatisfied 保持同一角色/版本满意标准：
+        // 特殊版本词曲接受 PROBABLE（在 applyProbable 开启时），普通原版则期望 VERIFIED/CONFLICT（允许补漏升级）
+        boolean allowProbableForWork = alt && applyProbable;
+        List<String> missing = new ArrayList<>(3);
+        if (!hasMetadataRole(base, "composers")
+                && !isNativeFieldSatisfied(d == null ? null : d.getComposers(), allowProbableForWork)) {
+            missing.add("composers");
+        }
+        if (!inst && !hasMetadataRole(base, "lyricists")
+                && !isNativeFieldSatisfied(d == null ? null : d.getLyricists(), allowProbableForWork)) {
+            missing.add("lyricists");
+        }
+        if (!alt && !hasMetadataRole(base, "arrangers")
+                && !isNativeFieldSatisfied(d == null ? null : d.getArrangers(), false)) {
+            missing.add("arrangers");
+        }
+        return missing;
+    }
+
+    private static boolean isNativeFieldSatisfied(ReviewItem.CreditFieldResult field, boolean allowProbable) {
+        if (field == null || field.getStatus() == null) return false;
+        return switch (field.getStatus()) {
+            case VERIFIED -> field.getNames() != null && !field.getNames().isEmpty();
+            case PROBABLE -> allowProbable && field.getNames() != null && !field.getNames().isEmpty();
+            case CONFLICT -> field.getCandidates() != null && !field.getCandidates().isEmpty();
+            default -> false;
+        };
+    }
+
+    private static boolean hasMetadataRole(MusicMetadata base, String role) {
+        if (base == null) return false;
+        return switch (role) {
+            case "composers" -> hasRole(base.getComposers(), base.getComposer());
+            case "lyricists" -> hasRole(base.getLyricists(), base.getLyricist());
+            case "arrangers" -> hasRole(base.getArrangers(), base.getArranger());
+            default -> false;
+        };
+    }
+
+    private static String formatBatchDetail(List<ReviewItem.OnlineTrack> batch) {
+        if (batch == null || batch.isEmpty()) return "";
+        List<String> titles = new ArrayList<>();
+        for (ReviewItem.OnlineTrack t : batch) {
+            if (t != null && t.getTitle() != null && !t.getTitle().isBlank()) {
+                titles.add(t.getTitle().trim());
+                if (titles.size() >= 3) break;
+            }
+        }
+        String joined = String.join(" / ", titles);
+        return batch.size() > 3 ? joined + "…" : joined;
     }
 
     private static void applyAllowedRoleMask(ReviewItem.OnlineCandidate candidate,
@@ -231,9 +523,9 @@ public class OnlineIdentificationService implements AutoCloseable {
                 || (base.getLyricist() != null && !base.getLyricist().isBlank()));
             boolean hasMbArr = base != null && ((base.getArrangers() != null && !base.getArrangers().isEmpty())
                 || (base.getArranger() != null && !base.getArranger().isBlank()));
-            boolean instrumental = CreditEvidenceVerifier.isInstrumentalTrack(tr.getTitle(), null);
-
             ReviewItem.TrackCreditDetail cd = tr.getCreditDetail();
+            String vt = cd != null ? cd.getVersionType() : null;
+            boolean instrumental = CreditEvidenceVerifier.isInstrumentalTrack(tr.getTitle(), vt, tr.getMediumTitle());
             if (hasMbComp) {
                 tr.setComposers(List.of());
                 if (cd != null) cd.setComposers(notSearchedField());
@@ -377,10 +669,11 @@ public class OnlineIdentificationService implements AutoCloseable {
         Map<String, WebPageFetcher.FetchedPage> sessionFetchedPages = new LinkedHashMap<>();
 
         checkInterrupted();
+        int nativeAlbumMaxTokens = isNative ? computeNativeAlbumSearchMaxTokens(files.size()) : 0;
         WebSearchClient.ProgressListener r1Progress = bridgeClientProgress(progress, 1, itemId, files.size(), false);
         emitProgress(progress, 1, isTavily ? "ROUND1_QUERIES" : "ROUND1_NATIVE_SEARCH",
             1, 0, 0, 0, 22, null, itemId, files.size(), false);
-        WebSearchClient.SearchResponse first = client.search(SYSTEM, prompt, r1Progress);
+        WebSearchClient.SearchResponse first = client.search(SYSTEM, prompt, r1Progress, nativeAlbumMaxTokens);
         checkInterrupted();
         addCitationsToPool(citationPoolByCanon, first.getCitations());
         Parsed parsed = parse(first, List.of(), citationPoolByCanon, Map.of(), isNative);
@@ -403,14 +696,26 @@ public class OnlineIdentificationService implements AutoCloseable {
             // 如果在第一轮完成后用户请求中止，直接保留已落盘的第一轮结果并退出
             checkInterrupted();
             ranSecondRound = true;
-            String secondPrompt = prompt + "\nFIRST ROUND FINDINGS:\n" + first.getText()
-                + "\nRun a second, narrower search using aliases, original-language names, catalog numbers, official pages, Discogs or VGMdb."
-                + " Return the same JSON schema.";
+            StringBuilder secondPromptBuilder = new StringBuilder(prompt)
+                .append("\nFIRST ROUND FINDINGS:\n").append(first.getText());
+            if (!parsed.rejectionSummaries.isEmpty()) {
+                secondPromptBuilder.append("\nFIRST ROUND CANDIDATE REJECTION REASONS (you MUST fix these in round 2):\n");
+                for (String rej : parsed.rejectionSummaries) {
+                    secondPromptBuilder.append("- ").append(rej).append('\n');
+                }
+                secondPromptBuilder.append("Ensure candidate.source_urls copies verbatim URLs from searched HIGH sources ")
+                    .append("(MusicBrainz, Discogs, VGMdb, Apple Music, Spotify, OTOTOY, Mora, or official label discography pages) ")
+                    .append("or at least two independent MEDIUM domains.\n");
+            }
+            secondPromptBuilder.append("\nRun a second, narrower search using aliases, original-language names, catalog numbers, ")
+                .append("official label discography pages, Apple Music, OTOTOY, Mora, MusicBrainz, Discogs or VGMdb.")
+                .append(" Return the same JSON schema.");
+            String secondPrompt = secondPromptBuilder.toString();
             try {
                 WebSearchClient.ProgressListener r2Progress = bridgeClientProgress(progress, 2, itemId, files.size(), true);
                 emitProgress(progress, 3, isTavily ? "ROUND2_QUERIES" : "ROUND2_NATIVE_SEARCH",
                     2, 0, 0, parsed.clues.size(), 82, null, itemId, files.size(), true);
-                WebSearchClient.SearchResponse second = client.search(SYSTEM, secondPrompt, r2Progress);
+                WebSearchClient.SearchResponse second = client.search(SYSTEM, secondPrompt, r2Progress, nativeAlbumMaxTokens);
                 checkInterrupted();
                 lastResponse = second;
                 addCitationsToPool(citationPoolByCanon, second.getCitations());
@@ -439,23 +744,30 @@ public class OnlineIdentificationService implements AutoCloseable {
             }
         }
 
-        // 原生模式：若单轮已产出正式候选，但所有曲目均无幕后人员且未触发第 2 轮，则执行最多 1 次定向原生词曲编检索
+        // 原生模式：若单轮已产出正式候选，但所有曲目均无幕后人员且未触发第 2 轮，则执行原生专用幕后人员补全（含多轮分批补漏）
         if (isNative && config.isOnlineCreditsEnrichEnabled() && !ranSecondRound && !parsed.candidates.isEmpty()) {
             ReviewItem.OnlineCandidate best = selectBestCandidate(parsed.candidates);
             if (best != null && allTracksLackCredits(best)) {
                 checkInterrupted();
                 try {
-                    emitProgress(progress, 3, "CREDITS_GAP_FILL", 2, 1, 1, citationPoolByCanon.size(), 86,
-                        best.getTitle(), itemId, files.size(), true);
-                    String creditPrompt = buildNativeCreditsFollowUpPrompt(best);
-                    WebSearchClient.SearchResponse creditResp = client.search(SYSTEM, creditPrompt,
-                        bridgeNativeCreditsProgress(bridgeEnrichmentProgress(progress, itemId, files.size())));
-                    checkInterrupted();
-                    lastResponse = creditResp;
-                    addCitationsToPool(citationPoolByCanon, creditResp.getCitations());
-                    mergeEvidence(parsed.clues, creditResp.getCitations());
-                    if (applyNativeCreditsFollowUp(best, creditResp, citationPoolByCanon, sessionFetchedPages)) {
-                        save(item, creditResp, parsed, evidenceHash);
+                    Map<String, MusicMetadata> baseCredits = collectExistingBaseCredits(item, files);
+                    java.util.concurrent.atomic.AtomicReference<WebSearchClient.SearchResponse> latestCreditsResp =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                    boolean creditsInterrupted = runNativeCreditsEnrichmentLoop(
+                        client, best, baseCredits, Map.of(),
+                        citationPoolByCanon, sessionFetchedPages,
+                        bridgeEnrichmentProgress(progress, itemId, files.size()),
+                        resp -> {
+                            latestCreditsResp.set(resp);
+                            mergeEvidence(parsed.clues, resp.getCitations());
+                        });
+                    if (latestCreditsResp.get() != null) {
+                        lastResponse = latestCreditsResp.get();
+                        save(item, lastResponse, parsed, evidenceHash);
+                    }
+                    if (creditsInterrupted || Thread.currentThread().isInterrupted()) {
+                        Thread.currentThread().interrupt();
+                        throw new InterruptedException("cancelled");
                     }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -736,7 +1048,7 @@ public class OnlineIdentificationService implements AutoCloseable {
           .append("{\"needs_second_round\":boolean,\"candidates\":[{\"title\":string,\"artist\":string,\"artists\":[string],")
           .append("\"album_artist\":string,\"album_artists\":[string],\"release_date\":string,\"edition\":string,\"country\":string,")
           .append("\"label\":string,\"catalog_number\":string,\"barcode\":string,\"release_type\":\"album|single|ep|broadcast|other\",\"media_format\":string,\"cover_url\":string,\"confidence\":number 0..1,")
-          .append("\"reason\":string,\"tracks\":[{\"disc\":number,\"track\":number,\"title\":string,\"artist\":string,\"artists\":[string],")
+          .append("\"reason\":string,\"tracks\":[{\"disc\":number,\"disc_title\":string,\"track\":number,\"title\":string,\"artist\":string,\"artists\":[string],")
           .append("\"composers\":[string],\"lyricists\":[string],\"arrangers\":[string],\"duration\":number,")
           .append("\"version_type\":\"original|remix|alternate_arrangement|live|acoustic|instrumental|other\",")
           .append("\"credit_detail\":{\"lyricists\":Field,\"composers\":Field,\"arrangers\":Field}}],")
@@ -815,7 +1127,7 @@ public class OnlineIdentificationService implements AutoCloseable {
             if(result.candidates.size()>=5) break;
             if(!el.isJsonObject()) continue;
             ReviewItem.OnlineCandidate c=parseCandidate(el.getAsJsonObject(), evidencePool,
-                mergedPool, fetchedPagesByCanon, allowNativePoolWithoutBody);
+                mergedPool, fetchedPagesByCanon, allowNativePoolWithoutBody, result.rejectionSummaries);
             if(c.isOfficialCandidate()) result.candidates.add(c);
         }
         JsonArray clues=arr(json,"clues");
@@ -836,7 +1148,8 @@ public class OnlineIdentificationService implements AutoCloseable {
             List<ReviewItem.OnlineEvidence> allEvidence,
             Map<String, WebSearchClient.Citation> citationPoolByCanon,
             Map<String, WebPageFetcher.FetchedPage> fetchedPagesByCanon,
-            boolean allowNativePoolWithoutBody) {
+            boolean allowNativePoolWithoutBody,
+            List<String> rejectionSummaries) {
         ReviewItem.OnlineCandidate c=new ReviewItem.OnlineCandidate();c.setId(UUID.randomUUID().toString());
         c.setTitle(str(o,"title"));c.setArtist(str(o,"artist"));c.setAlbumArtist(str(o,"album_artist"));
         c.setArtists(new ArrayList<>(resolveStructuredArtists(c.getArtist(), strList(o, "artists"), List.of(), null)));
@@ -850,31 +1163,78 @@ public class OnlineIdentificationService implements AutoCloseable {
         c.setReleaseType(str(o,"release_type"));
         c.setMediaFormat(str(o,"media_format"));
         c.setCoverUrl(str(o,"cover_url"));c.setConfidence(normalizeConfidence(number(o,"confidence")));c.setReason(str(o,"reason"));
+        List<String> declaredUrls = new ArrayList<>();
         Set<String> canonicalSourceUrls = new HashSet<>();
+        Set<String> platformSourceKeys = new HashSet<>();
         JsonArray urls = arr(o, "source_urls");
         if (urls != null) {
             for (JsonElement u : urls) {
                 if (u.isJsonPrimitive()) {
-                    String canon = WebSearchClient.canonicalizeUrl(u.getAsString());
+                    String raw = u.getAsString();
+                    if (raw != null && !raw.isBlank()) {
+                        declaredUrls.add(raw.trim());
+                    }
+                    String canon = WebSearchClient.canonicalizeUrl(raw);
                     if (!canon.isEmpty()) {
                         canonicalSourceUrls.add(canon);
+                    }
+                    String pkey = WebSearchClient.platformEntityKey(raw);
+                    if (!pkey.isEmpty()) {
+                        platformSourceKeys.add(pkey);
                     }
                 }
             }
         }
         // 模型未标注 source_urls 时不得继承全部检索证据：否则只要本轮搜索出现过任意一个
         // HIGH 域名，候选就会无条件通过来源门槛，恰好在模型输出不规范时失效。
-        // 按规范化 URL 匹配，兼顾剥离 ?utm_source=openai / 尾斜杠差异，同时坚决拦截未入池的捏造 URL。
-        Set<String> matchedCanonical = new HashSet<>();
+        // 第一轮按规范化 URL 精确匹配，第二轮按主流平台同实体 ID（如 Apple Music /us/ vs /jp/）择优回落（HIGH > MEDIUM > LOW），
+        // 且始终绑定到服务端真实证据项，坚决拦截未入池或不同 ID 的捏造 URL。
+        Map<String, ReviewItem.OnlineEvidence> matchedByCanon = new LinkedHashMap<>();
+        Map<String, ReviewItem.OnlineEvidence> matchedByPlatformKey = new LinkedHashMap<>();
         for (ReviewItem.OnlineEvidence e : allEvidence) {
             String canon = WebSearchClient.canonicalizeUrl(e.getUrl());
-            if (!canon.isEmpty() && canonicalSourceUrls.contains(canon) && matchedCanonical.add(canon)) {
+            if (!canon.isEmpty() && canonicalSourceUrls.contains(canon) && !matchedByCanon.containsKey(canon)) {
+                matchedByCanon.put(canon, e);
                 c.getSources().add(e);
+                String pkey = WebSearchClient.platformEntityKey(e.getUrl());
+                if (!pkey.isEmpty()) {
+                    matchedByPlatformKey.putIfAbsent(pkey, e);
+                }
+            }
+        }
+        if (!platformSourceKeys.isEmpty()) {
+            Map<String, ReviewItem.OnlineEvidence> bestPoolByPlatformKey = new LinkedHashMap<>();
+            for (ReviewItem.OnlineEvidence e : allEvidence) {
+                String pkey = WebSearchClient.platformEntityKey(e.getUrl());
+                if (pkey.isEmpty() || !platformSourceKeys.contains(pkey) || matchedByPlatformKey.containsKey(pkey)) {
+                    continue;
+                }
+                ReviewItem.OnlineEvidence prev = bestPoolByPlatformKey.get(pkey);
+                if (prev == null || evidenceReliabilityRank(e.getReliability()) > evidenceReliabilityRank(prev.getReliability())) {
+                    bestPoolByPlatformKey.put(pkey, e);
+                }
+            }
+            for (Map.Entry<String, ReviewItem.OnlineEvidence> entry : bestPoolByPlatformKey.entrySet()) {
+                ReviewItem.OnlineEvidence best = entry.getValue();
+                String canon = WebSearchClient.canonicalizeUrl(best.getUrl());
+                if (!canon.isEmpty() && !matchedByCanon.containsKey(canon)) {
+                    matchedByCanon.put(canon, best);
+                    matchedByPlatformKey.put(entry.getKey(), best);
+                    c.getSources().add(best);
+                }
             }
         }
         long high=c.getSources().stream().filter(e->"HIGH".equals(e.getReliability())).count();
         long mediumDomains=c.getSources().stream().filter(e->"MEDIUM".equals(e.getReliability())).map(ReviewItem.OnlineEvidence::getDomain).distinct().count();
         c.setOfficialCandidate(high>=1||mediumDomains>=2);
+        if (!c.isOfficialCandidate()) {
+            String perUrlLog = buildPerUrlRejectionLog(c, declaredUrls, matchedByCanon, matchedByPlatformKey, high, mediumDomains);
+            log.info("联网识别候选未达来源门槛已过滤: {}", perUrlLog);
+            String promptSummary = buildCandidateRejectionSummary(c, declaredUrls, matchedByCanon, matchedByPlatformKey, high, mediumDomains);
+            if (rejectionSummaries != null && rejectionSummaries.size() < 5) {
+                rejectionSummaries.add(promptSummary);
+            }
+        }
         boolean applyProbable = config == null || config.isOnlineCreditsApplyProbable();
         String artistHint = c.getAlbumArtist() != null && !c.getAlbumArtist().isBlank() ? c.getAlbumArtist() : c.getArtist();
         JsonArray tracks=arr(o,"tracks");
@@ -884,6 +1244,13 @@ public class OnlineIdentificationService implements AutoCloseable {
                 JsonObject t=te.getAsJsonObject();
                 ReviewItem.OnlineTrack track=new ReviewItem.OnlineTrack();
                 track.setDiscNo(integer(t,"disc"));
+                String discTitle = str(t, "disc_title");
+                if (discTitle == null || discTitle.isBlank()) {
+                    discTitle = str(t, "medium_title");
+                }
+                if (discTitle != null && !discTitle.isBlank()) {
+                    track.setMediumTitle(discTitle.trim());
+                }
                 track.setTrackNo(integer(t,"track"));
                 track.setTitle(str(t,"title"));
                 track.setArtist(str(t,"artist"));
@@ -976,37 +1343,72 @@ public class OnlineIdentificationService implements AutoCloseable {
         return false;
     }
 
-    /** 原生模式下对前 6 个被曲目证据引用的页面执行零费用直连正文复核，成功则升级为正文核验、失配则拦截幻觉。 */
+    /** 原生模式下对尚未尝试过的证据页面执行零费用直连正文复核，成功则升级为正文核验、失配则拦截幻觉。 */
     private void verifyNativeCandidatesWithDirectFetch(Parsed parsed,
                                                        Map<String, WebSearchClient.Citation> citationPoolByCanon,
                                                        Map<String, WebPageFetcher.FetchedPage> sessionFetchedPages)
             throws InterruptedException {
         if (webPageFetcher == null || parsed == null || parsed.candidates.isEmpty()) return;
-        Map<String, String> urlsToFetch = new LinkedHashMap<>();
+        Set<String> alreadyAttempted = new HashSet<>();
+        if (sessionFetchedPages != null) {
+            alreadyAttempted.addAll(sessionFetchedPages.keySet());
+        }
         String artistHint = "";
+        List<ReviewItem.OnlineTrack> allTracks = new ArrayList<>();
         for (ReviewItem.OnlineCandidate c : parsed.candidates) {
             if (artistHint.isEmpty()) {
                 artistHint = c.getAlbumArtist() != null && !c.getAlbumArtist().isBlank()
                     ? c.getAlbumArtist() : nz(c.getArtist());
             }
+            if (c.getTracks() != null) {
+                allTracks.addAll(c.getTracks());
+            }
+        }
+        Map<String, WebPageFetcher.FetchedPage> effectiveFetched = fetchUncachedNativeEvidencePages(
+            allTracks, artistHint, sessionFetchedPages, alreadyAttempted, MAX_NATIVE_DIRECT_VERIFY_PAGES);
+        if (effectiveFetched.isEmpty()) return;
+
+        boolean applyProbable = config == null || config.isOnlineCreditsApplyProbable();
+        for (ReviewItem.OnlineCandidate c : parsed.candidates) {
+            String albumHint = c.getAlbumArtist() != null && !c.getAlbumArtist().isBlank()
+                ? c.getAlbumArtist() : nz(c.getArtist());
             if (c.getTracks() == null) continue;
             for (ReviewItem.OnlineTrack t : c.getTracks()) {
-                ReviewItem.TrackCreditDetail d = t == null ? null : t.getCreditDetail();
-                if (d == null) continue;
-                collectEvidenceUrls(d.getLyricists(), urlsToFetch);
-                collectEvidenceUrls(d.getComposers(), urlsToFetch);
-                collectEvidenceUrls(d.getArrangers(), urlsToFetch);
-                if (urlsToFetch.size() >= MAX_NATIVE_DIRECT_VERIFY_PAGES) break;
+                if (t != null && t.getCreditDetail() != null) {
+                    String trackHint = (t.getArtist() != null && !t.getArtist().isBlank()) ? t.getArtist() : albumHint;
+                    CreditEvidenceVerifier.verifyTrack(t, trackHint, effectiveFetched, citationPoolByCanon, true, applyProbable);
+                }
             }
-            if (urlsToFetch.size() >= MAX_NATIVE_DIRECT_VERIFY_PAGES) break;
         }
-        if (urlsToFetch.isEmpty()) return;
+    }
 
+    /** 仅从未缓存且未曾尝试直连的证据 URL 中按剩余预算执行直连正文复核，并记录失败尝试避免后续批次重复消耗配额。 */
+    private Map<String, WebPageFetcher.FetchedPage> fetchUncachedNativeEvidencePages(
+            List<ReviewItem.OnlineTrack> tracks,
+            String artistHint,
+            Map<String, WebPageFetcher.FetchedPage> sessionFetchedPages,
+            Set<String> attemptedCanonUrls,
+            int remainingBudget) throws InterruptedException {
+        if (webPageFetcher == null || tracks == null || tracks.isEmpty() || remainingBudget <= 0) {
+            return sessionFetchedPages == null ? Map.of() : sessionFetchedPages;
+        }
+        Map<String, String> urlsToFetch = new LinkedHashMap<>();
+        for (ReviewItem.OnlineTrack t : tracks) {
+            if (urlsToFetch.size() >= remainingBudget) break;
+            ReviewItem.TrackCreditDetail d = t == null ? null : t.getCreditDetail();
+            if (d == null) continue;
+            collectEvidenceUrls(d.getLyricists(), urlsToFetch, attemptedCanonUrls, remainingBudget);
+            collectEvidenceUrls(d.getComposers(), urlsToFetch, attemptedCanonUrls, remainingBudget);
+            collectEvidenceUrls(d.getArrangers(), urlsToFetch, attemptedCanonUrls, remainingBudget);
+        }
         Map<String, WebPageFetcher.FetchedPage> fetched = new LinkedHashMap<>();
-        for (String url : urlsToFetch.values()) {
+        for (Map.Entry<String, String> entry : urlsToFetch.entrySet()) {
             checkInterrupted();
+            if (attemptedCanonUrls != null) {
+                attemptedCanonUrls.add(entry.getKey());
+            }
             try {
-                WebPageFetcher.FetchedPage p = webPageFetcher.fetchDirectOnly(url, artistHint);
+                WebPageFetcher.FetchedPage p = webPageFetcher.fetchDirectOnly(entry.getValue(), artistHint);
                 if (p != null && p.ok()) {
                     fetched.put(p.canonicalUrl(), p);
                     if (sessionFetchedPages != null) {
@@ -1019,28 +1421,21 @@ public class OnlineIdentificationService implements AutoCloseable {
                 // 免费直连复核失败时静默降级为原生服务端来源池核验，绝不阻塞主流程
             }
         }
-        if (fetched.isEmpty()) return;
-
-        boolean applyProbable = config == null || config.isOnlineCreditsApplyProbable();
-        for (ReviewItem.OnlineCandidate c : parsed.candidates) {
-            String hint = c.getAlbumArtist() != null && !c.getAlbumArtist().isBlank()
-                ? c.getAlbumArtist() : nz(c.getArtist());
-            if (c.getTracks() == null) continue;
-            for (ReviewItem.OnlineTrack t : c.getTracks()) {
-                if (t != null && t.getCreditDetail() != null) {
-                    CreditEvidenceVerifier.verifyTrack(t, hint, fetched, citationPoolByCanon, true, applyProbable);
-                }
-            }
-        }
+        return (sessionFetchedPages != null && !sessionFetchedPages.isEmpty()) ? sessionFetchedPages : fetched;
     }
 
-    private static void collectEvidenceUrls(ReviewItem.CreditFieldResult field, Map<String, String> out) {
+    private static void collectEvidenceUrls(ReviewItem.CreditFieldResult field,
+                                            Map<String, String> out,
+                                            Set<String> skipCanonUrls,
+                                            int limit) {
         if (field == null || field.getEvidence() == null) return;
         for (ReviewItem.CreditEvidenceItem ev : field.getEvidence()) {
-            if (out.size() >= MAX_NATIVE_DIRECT_VERIFY_PAGES) return;
+            if (out.size() >= limit) return;
             if (ev != null && ev.getUrl() != null && !ev.getUrl().isBlank()) {
                 String canon = WebSearchClient.canonicalizeUrl(ev.getUrl());
-                if (!canon.isEmpty() && !out.containsKey(canon)) {
+                if (!canon.isEmpty()
+                        && (skipCanonUrls == null || !skipCanonUrls.contains(canon))
+                        && !out.containsKey(canon)) {
                     out.put(canon, ev.getUrl());
                 }
             }
@@ -1083,24 +1478,64 @@ public class OnlineIdentificationService implements AutoCloseable {
         return f.getNames() != null && !f.getNames().isEmpty();
     }
 
-    private String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate) {
-        return buildNativeCreditsFollowUpPrompt(candidate, Map.of(), Map.of());
+    String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate) {
+        return buildNativeCreditsFollowUpPrompt(candidate, candidate == null ? List.of() : candidate.getTracks(),
+            Map.of(), Map.of(), false);
     }
 
-    private String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate,
-                                                    Map<String, MusicMetadata> mbExistingByPath,
-                                                    Map<String, MusicMetadata> localHintsByPath) {
+    String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate,
+                                            Map<String, MusicMetadata> mbExistingByPath,
+                                            Map<String, MusicMetadata> localHintsByPath) {
+        return buildNativeCreditsFollowUpPrompt(candidate, candidate == null ? List.of() : candidate.getTracks(),
+            mbExistingByPath, localHintsByPath, false);
+    }
+
+    String buildNativeCreditsFollowUpPrompt(ReviewItem.OnlineCandidate candidate,
+                                            List<ReviewItem.OnlineTrack> focusTracks,
+                                            Map<String, MusicMetadata> mbExistingByPath,
+                                            Map<String, MusicMetadata> localHintsByPath,
+                                            boolean isBatchFollowUp) {
+        boolean applyProbable = config == null || config.isOnlineCreditsApplyProbable();
+        String albumArtist = candidate.getAlbumArtist() != null && !candidate.getAlbumArtist().isBlank()
+            ? candidate.getAlbumArtist() : nz(candidate.getArtist());
         StringBuilder sb = new StringBuilder();
-        sb.append("Find the track-level songwriter/composer/lyricist/arranger credits for this exact confirmed release.\n")
-          .append("ALBUM: ").append(nz(candidate.getTitle())).append('\n')
-          .append("ARTIST: ").append(nz(candidate.getAlbumArtist() != null ? candidate.getAlbumArtist() : candidate.getArtist())).append('\n')
-          .append("RELEASE_DATE: ").append(nz(candidate.getReleaseDate())).append('\n')
-          .append("TRACKS:\n");
+        if (isBatchFollowUp) {
+            sb.append("Targeted per-track gap-fill: find the missing songwriter/composer/lyricist/arranger credits ONLY for the listed tracks below.\n")
+              .append("IMPORTANT: Search EACH listed track INDIVIDUALLY using its own track artist and song title (e.g. \"<artist> <title> 作詞 作曲 編曲\" or \"<artist> <title> lyrics composer arranger\"), ")
+              .append("instead of only searching the parent release title.\n");
+        } else {
+            sb.append("Find the track-level songwriter/composer/lyricist/arranger credits for this confirmed release.\n");
+        }
+        sb.append("ALBUM: ").append(nz(candidate.getTitle())).append('\n');
+        if (candidate.getEdition() != null && !candidate.getEdition().isBlank()) {
+            sb.append("EDITION / DISAMBIGUATION: ").append(candidate.getEdition().trim()).append('\n');
+        }
+        sb.append("ALBUM_ARTIST: ").append(albumArtist).append('\n')
+          .append("RELEASE_DATE: ").append(nz(candidate.getReleaseDate())).append('\n');
+        appendCreditsRegionPreference(sb);
+        sb.append("TRACKS:\n");
         boolean hasHints = false;
+        boolean hasLiveOrAcousticDisc = false;
         int i = 1;
-        for (ReviewItem.OnlineTrack t : candidate.getTracks()) {
-            sb.append(i++).append(". disc=").append(t.getDiscNo()).append(" track=").append(t.getTrackNo())
-              .append(" title=\"").append(nz(t.getTitle())).append("\"");
+        List<ReviewItem.OnlineTrack> tracksToList = focusTracks == null ? List.of() : focusTracks;
+        for (ReviewItem.OnlineTrack t : tracksToList) {
+            if (t == null) continue;
+            sb.append(i++).append(". disc=").append(t.getDiscNo());
+            if (t.getMediumTitle() != null && !t.getMediumTitle().isBlank()) {
+                sb.append(" disc_title=\"").append(t.getMediumTitle().trim()).append('"');
+                if (CreditEvidenceVerifier.isAltVersionTrack(t.getMediumTitle(), null)) {
+                    hasLiveOrAcousticDisc = true;
+                }
+            }
+            sb.append(" track=").append(t.getTrackNo())
+              .append(" title=\"").append(nz(t.getTitle())).append('"');
+            String trackArtist = (t.getArtist() != null && !t.getArtist().isBlank()) ? t.getArtist().trim() : albumArtist;
+            if (!trackArtist.isBlank()) {
+                sb.append(" artist=\"").append(trackArtist).append('"');
+            }
+            if (CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), null)) {
+                hasLiveOrAcousticDisc = true;
+            }
             String pathKey = t.getMatchedFilePath();
             MusicMetadata mbBase = (mbExistingByPath != null && pathKey != null) ? mbExistingByPath.get(pathKey) : null;
             if (mbBase != null) {
@@ -1110,6 +1545,16 @@ public class OnlineIdentificationService implements AutoCloseable {
                 if (hasRole(mbBase.getArrangers(), mbBase.getArranger())) present.add("arrangers");
                 if (!present.isEmpty()) {
                     sb.append(" already_in_musicbrainz=").append(present);
+                }
+            }
+            if (isBatchFollowUp) {
+                String confirmedSummary = formatConfirmedRolesSummary(t);
+                if (!confirmedSummary.isEmpty()) {
+                    sb.append(" current_credits={").append(confirmedSummary).append('}');
+                }
+                List<String> missingRoles = missingRequiredRolesForTrack(t, mbExistingByPath, applyProbable);
+                if (!missingRoles.isEmpty()) {
+                    sb.append(" still_missing_roles=").append(missingRoles);
                 }
             }
             MusicMetadata localHint = (localHintsByPath != null && pathKey != null) ? localHintsByPath.get(pathKey) : null;
@@ -1125,17 +1570,47 @@ public class OnlineIdentificationService implements AutoCloseable {
             }
             sb.append('\n');
         }
+        if (hasLiveOrAcousticDisc) {
+            sb.append("LIVE / ACOUSTIC / BONUS DISC RULE: Some listed tracks are live, acoustic, or alternate versions of existing songs. ")
+              .append("Composers and lyricists belong to the original song Work — you MUST search each song individually (using its track artist + title), ")
+              .append("fill composers.names and lyricists.names from authoritative original-song sources, and set version_match=\"original_only\" with status=\"probable\" ")
+              .append("(NEVER leave names=[] when you found valid original-song evidence!). ")
+              .append("Leave arrangers empty unless you find explicit arranger credits for THAT exact live/acoustic version (version_match=\"exact_version\").\n");
+        }
         if (hasHints) {
             sb.append("NOTE: unverified_local_hints are clues from local audio file tags ONLY. Search public authoritative sources to verify them and return verbatim web evidence URLs/quotes; NEVER output a hint without real public web evidence.\n");
         }
-        sb.append("Search official artist/label discography, press releases, lyric databases (Uta-Net/UtaTen/Lyrical Nonsense), YouTube descriptions, and VGMdb/OTOTOY.\n")
+        sb.append("Search official artist/label discography, press releases, lyric databases (Uta-Net/UtaTen/Lyrical Nonsense), YouTube descriptions, Wikipedia, and VGMdb/OTOTOY.\n")
           .append("Return ONLY JSON: {\"tracks\":[{\"disc\":number,\"track\":number,\"title\":string,\"version_type\":string,")
           .append("\"credit_detail\":{\"lyricists\":Field,\"composers\":Field,\"arrangers\":Field}}]}\n")
           .append("where Field={\"names\":[string],\"status\":\"verified|probable|conflict|not_found|not_searched\",")
           .append("\"evidence\":[{\"url\":string,\"source_type\":string,\"quote\":string,\"version_match\":\"exact_version|original_only|album_level_only|mismatch|unknown\"}],")
           .append("\"candidates\":[{\"names\":[string],\"urls\":[string],\"quotes\":[string]}],\"notes\":string|null}.\n")
-          .append("Follow all anti-hallucination, Instrumental no-lyricist, Remix arranger anti-inheritance, and Remixer!=Arranger rules.");
+          .append("Ensure every name in names[] literally appears in evidence[].quote, copy URLs verbatim from searched/opened pages, ")
+          .append("and follow all anti-hallucination, Instrumental no-lyricist, Remix/Live arranger anti-inheritance, and Remixer!=Arranger rules.");
         return sb.toString();
+    }
+
+    private void appendCreditsRegionPreference(StringBuilder sb) {
+        List<String> rawRegions = config == null ? null : config.getReleaseCountryPriority();
+        if (rawRegions == null || rawRegions.isEmpty()) {
+            return;
+        }
+        String primaryRegion = null;
+        for (String region : rawRegions) {
+            if (region == null) continue;
+            String code = region.trim().toUpperCase(Locale.ROOT);
+            if (!code.isEmpty() && !"XW".equals(code) && !"XE".equals(code)) {
+                primaryRegion = code;
+                break;
+            }
+        }
+        if (primaryRegion != null) {
+            sb.append("PREFERRED SOURCE LANGUAGE / REGION: ").append(primaryRegion)
+              .append(" (").append(regionLanguageHint(primaryRegion)).append("). ")
+              .append("Prefer searching authoritative sources written in this language so creator names and verbatim quotes match in native script; ")
+              .append("if only a foreign/romanized source is available for a track, keep the source's exact attested spelling in names[] so it matches evidence[].quote.\n");
+        }
     }
 
     private static boolean hasRole(List<String> list, String single) {
@@ -1154,10 +1629,40 @@ public class OnlineIdentificationService implements AutoCloseable {
         return single == null ? "" : single.trim();
     }
 
+    private static String formatConfirmedRolesSummary(ReviewItem.OnlineTrack t) {
+        if (t == null || t.getCreditDetail() == null) return "";
+        ReviewItem.TrackCreditDetail d = t.getCreditDetail();
+        List<String> parts = new ArrayList<>(3);
+        appendConfirmedRoleSummary(parts, "composers", d.getComposers());
+        appendConfirmedRoleSummary(parts, "lyricists", d.getLyricists());
+        appendConfirmedRoleSummary(parts, "arrangers", d.getArrangers());
+        return String.join("; ", parts);
+    }
+
+    private static void appendConfirmedRoleSummary(List<String> parts, String role, ReviewItem.CreditFieldResult field) {
+        if (field == null || field.getStatus() == null) return;
+        if (field.getStatus() == ReviewItem.CreditStatus.VERIFIED && field.getNames() != null && !field.getNames().isEmpty()) {
+            parts.add(role + "=VERIFIED:" + String.join(", ", field.getNames()));
+        } else if (field.getStatus() == ReviewItem.CreditStatus.PROBABLE && field.getNames() != null && !field.getNames().isEmpty()) {
+            parts.add(role + "=PROBABLE:" + String.join(", ", field.getNames()));
+        } else if (field.getStatus() == ReviewItem.CreditStatus.CONFLICT) {
+            parts.add(role + "=CONFLICT");
+        }
+    }
+
+    /**
+     * 将本批 Native 响应在暂存副本上完成确定性核验与免费直连正文复核后，再原子合并提交到目标曲目：
+     * - 仅允许匹配本次请求的 {@code focusTracks}，拒收批次外曲目防止错写；
+     * - 先解析生效版本类型（非 original 特殊/伴奏版本优先于 original），再执行直连正文复核，最后才合并；
+     * - 合并后再按生效版本类型重跑护栏核验，防止跨轮版本切换放行不兼容的原版编曲或伴奏作词；
+     * - 任一阶段收到中断信号直接抛出 {@link InterruptedException}，不污染目标曲目已有核验结果。
+     */
     private boolean applyNativeCreditsFollowUp(ReviewItem.OnlineCandidate targetCandidate,
+                                               List<ReviewItem.OnlineTrack> focusTracks,
                                                WebSearchClient.SearchResponse response,
                                                Map<String, WebSearchClient.Citation> citationPoolByCanon,
-                                               Map<String, WebPageFetcher.FetchedPage> sessionFetchedPages)
+                                               Map<String, WebPageFetcher.FetchedPage> sessionFetchedPages,
+                                               Set<String> attemptedDirectFetchCanon)
             throws InterruptedException {
         JsonObject json = LlmAlbumJudge.parseJsonObject(response.getText());
         if (json == null) return false;
@@ -1170,29 +1675,134 @@ public class OnlineIdentificationService implements AutoCloseable {
         }
         if (tracksArr == null || tracksArr.isEmpty()) return false;
 
+        List<ReviewItem.OnlineTrack> allowedTargets = (focusTracks != null && !focusTracks.isEmpty())
+            ? focusTracks : targetCandidate.getTracks();
         boolean applyProbable = config == null || config.isOnlineCreditsApplyProbable();
-        String artistHint = targetCandidate.getAlbumArtist() != null && !targetCandidate.getAlbumArtist().isBlank()
+        String albumArtistHint = targetCandidate.getAlbumArtist() != null && !targetCandidate.getAlbumArtist().isBlank()
             ? targetCandidate.getAlbumArtist() : nz(targetCandidate.getArtist());
-        boolean updated = false;
+
+        // Stage 1: 在隔离 probe 上解析并做初步核验，收集待直连复核的证据 URL（此时绝不修改 target 曲目）
+        record StagedIncoming(ReviewItem.OnlineTrack target, ReviewItem.OnlineTrack probe,
+                              ReviewItem.TrackCreditDetail rawIncoming, String effectiveVersionType, String trackHint) {}
+        List<StagedIncoming> staged = new ArrayList<>();
+        Set<ReviewItem.OnlineTrack> seenTargets = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        Map<String, WebPageFetcher.FetchedPage> existingPages =
+            sessionFetchedPages == null ? Map.of() : sessionFetchedPages;
+
         for (int i = 0; i < tracksArr.size(); i++) {
             JsonElement el = tracksArr.get(i);
             if (!el.isJsonObject()) continue;
             JsonObject to = el.getAsJsonObject();
-            ReviewItem.OnlineTrack matched = matchCandidateTrack(to, targetCandidate.getTracks(), i);
-            if (matched == null) continue;
-            ReviewItem.TrackCreditDetail detail = CreditEvidenceVerifier.parseCreditDetailJson(to);
-            if (detail != null) {
-                matched.setCreditDetail(detail);
-                CreditEvidenceVerifier.verifyTrack(matched, artistHint, Map.of(), citationPoolByCanon, true, applyProbable);
-                updated = true;
+            ReviewItem.OnlineTrack matched = matchCandidateTrack(to, allowedTargets, i);
+            if (matched == null || !seenTargets.add(matched)) continue;
+            ReviewItem.TrackCreditDetail rawIncoming = CreditEvidenceVerifier.parseCreditDetailJson(to);
+            if (rawIncoming == null) continue;
+
+            String existingVt = matched.getCreditDetail() != null ? matched.getCreditDetail().getVersionType() : null;
+            String effectiveVt = resolveEffectiveVersionType(existingVt, rawIncoming.getVersionType());
+            rawIncoming.setVersionType(effectiveVt);
+
+            ReviewItem.OnlineTrack probe = new ReviewItem.OnlineTrack();
+            probe.setTitle(matched.getTitle());
+            probe.setMediumTitle(matched.getMediumTitle());
+            probe.setArtist(matched.getArtist());
+            probe.setCreditDetail(deepCopyCreditDetail(rawIncoming));
+            String trackHint = (matched.getArtist() != null && !matched.getArtist().isBlank())
+                ? matched.getArtist() : albumArtistHint;
+            CreditEvidenceVerifier.verifyTrack(probe, trackHint, existingPages, citationPoolByCanon, true, applyProbable);
+            staged.add(new StagedIncoming(matched, probe, rawIncoming, effectiveVt, trackHint));
+        }
+        if (staged.isEmpty()) {
+            return false;
+        }
+
+        // Stage 2: 合并前先对本批新证据执行未缓存直连复核（受剩余预算与取消中断保护）
+        int alreadyTried = attemptedDirectFetchCanon == null ? 0 : attemptedDirectFetchCanon.size();
+        int remainingFetchBudget = Math.max(0, MAX_NATIVE_DIRECT_VERIFY_PAGES - alreadyTried);
+        List<ReviewItem.OnlineTrack> probeTracks = staged.stream().map(StagedIncoming::probe).toList();
+        Map<String, WebPageFetcher.FetchedPage> effectivePages = fetchUncachedNativeEvidencePages(
+            probeTracks, albumArtistHint, sessionFetchedPages, attemptedDirectFetchCanon, remainingFetchBudget);
+        checkInterrupted();
+
+        // Stage 3: 用最终正文池重新核验每条 staged probe，并在隔离副本上执行合并与跨轮版本护栏复核
+        record CommittedUpdate(ReviewItem.OnlineTrack target, ReviewItem.TrackCreditDetail mergedDetail) {}
+        List<CommittedUpdate> readyToCommit = new ArrayList<>(staged.size());
+        for (StagedIncoming item : staged) {
+            checkInterrupted();
+            ReviewItem.OnlineTrack finalProbe = new ReviewItem.OnlineTrack();
+            finalProbe.setTitle(item.target().getTitle());
+            finalProbe.setMediumTitle(item.target().getMediumTitle());
+            finalProbe.setArtist(item.target().getArtist());
+            finalProbe.setCreditDetail(deepCopyCreditDetail(item.rawIncoming()));
+            CreditEvidenceVerifier.verifyTrack(
+                finalProbe, item.trackHint(), effectivePages, citationPoolByCanon, true, applyProbable);
+
+            ReviewItem.TrackCreditDetail verifiedIncoming = finalProbe.getCreditDetail();
+            ReviewItem.TrackCreditDetail existingCopy = deepCopyCreditDetail(item.target().getCreditDetail());
+            ReviewItem.TrackCreditDetail merged;
+            if (existingCopy == null) {
+                merged = verifiedIncoming;
+            } else {
+                merged = new ReviewItem.TrackCreditDetail();
+                merged.setVersionType(item.effectiveVersionType());
+                merged.setLyricists(CreditEvidenceVerifier.mergeFieldResults(existingCopy.getLyricists(), verifiedIncoming.getLyricists()));
+                merged.setComposers(CreditEvidenceVerifier.mergeFieldResults(existingCopy.getComposers(), verifiedIncoming.getComposers()));
+                merged.setArrangers(CreditEvidenceVerifier.mergeFieldResults(existingCopy.getArrangers(), verifiedIncoming.getArrangers()));
+                // 若后续批次新发现了 live/acoustic/remix/instrumental 版本类型，必须在合并结果上重新应用版本/伴奏护栏
+                ReviewItem.OnlineTrack mergedProbe = new ReviewItem.OnlineTrack();
+                mergedProbe.setTitle(item.target().getTitle());
+                mergedProbe.setMediumTitle(item.target().getMediumTitle());
+                mergedProbe.setArtist(item.target().getArtist());
+                mergedProbe.setCreditDetail(merged);
+                CreditEvidenceVerifier.verifyTrack(
+                    mergedProbe, item.trackHint(), effectivePages, citationPoolByCanon, true, applyProbable);
+                merged = mergedProbe.getCreditDetail();
             }
+            readyToCommit.add(new CommittedUpdate(item.target(), merged));
         }
-        if (updated) {
-            Parsed wrapper = new Parsed();
-            wrapper.candidates.add(targetCandidate);
-            verifyNativeCandidatesWithDirectFetch(wrapper, citationPoolByCanon, sessionFetchedPages);
+
+        // Stage 4: 全部核验通过且未取消后一次性原子提交
+        checkInterrupted();
+        for (CommittedUpdate u : readyToCommit) {
+            u.target().setCreditDetail(u.mergedDetail());
+            CreditEvidenceVerifier.applyVerifiedCreditsToTrack(u.target(), applyProbable);
         }
-        return updated;
+        return !readyToCommit.isEmpty();
+    }
+
+    private static String resolveEffectiveVersionType(String existingVt, String incomingVt) {
+        String a = normalizeVersionTypeToken(existingVt);
+        String b = normalizeVersionTypeToken(incomingVt);
+        if (isInstrumentalVersionToken(a) || isInstrumentalVersionToken(b)) {
+            return isInstrumentalVersionToken(a) ? a : b;
+        }
+        if (isSpecializedNonOriginalVersion(a)) {
+            return a;
+        }
+        if (isSpecializedNonOriginalVersion(b)) {
+            return b;
+        }
+        if (!a.isEmpty() && !"original".equals(a)) return a;
+        if (!b.isEmpty()) return b;
+        return "original";
+    }
+
+    private static String normalizeVersionTypeToken(String raw) {
+        return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isInstrumentalVersionToken(String vt) {
+        return "instrumental".equals(vt) || "karaoke".equals(vt);
+    }
+
+    private static boolean isSpecializedNonOriginalVersion(String vt) {
+        return "remix".equals(vt) || "alternate_arrangement".equals(vt)
+            || "live".equals(vt) || "acoustic".equals(vt);
+    }
+
+    private ReviewItem.TrackCreditDetail deepCopyCreditDetail(ReviewItem.TrackCreditDetail src) {
+        if (src == null) return null;
+        return gson.fromJson(gson.toJson(src), ReviewItem.TrackCreditDetail.class);
     }
 
     private static ReviewItem.OnlineTrack matchCandidateTrack(JsonObject to,
@@ -1393,7 +2003,100 @@ public class OnlineIdentificationService implements AutoCloseable {
     /** 供人工确认阶段重算并比对，确保搜索后文件未被改动。必须与搜索时采用同一套收集语义。 */
     public String evidenceHashForFolder(File albumRoot)throws Exception{return evidenceHash(collect(albumRoot));}
     public String evidenceHash(List<File> files)throws Exception{MessageDigest md=MessageDigest.getInstance("SHA-256");for(File f:files){md.update(f.getAbsolutePath().getBytes(StandardCharsets.UTF_8));md.update(Long.toString(f.length()).getBytes());md.update(Long.toString(f.lastModified()).getBytes());MusicMetadata m=tagWriter.readTags(f);if(m!=null)md.update((nz(m.getTitle())+nz(m.getArtist())+nz(m.getAlbum())+nz(m.getTrackNo())+nz(m.getDiscNo())).getBytes(StandardCharsets.UTF_8));}StringBuilder sb=new StringBuilder();for(byte b:md.digest())sb.append(String.format("%02x",b));return sb.toString();}
-    static class Parsed{boolean needsSecondRound;List<ReviewItem.OnlineCandidate> candidates=new ArrayList<>();List<ReviewItem.OnlineEvidence> clues=new ArrayList<>();}
+    static int computeNativeAlbumSearchMaxTokens(int trackCount) {
+        int safeCount = Math.max(1, trackCount);
+        return Math.min(16384, 3000 + safeCount * 450);
+    }
+
+    static int computeNativeCreditsMaxTokens(int trackCount) {
+        int safeCount = Math.max(1, trackCount);
+        return Math.min(16384, 2500 + safeCount * 650);
+    }
+
+    private static int evidenceReliabilityRank(String rel) {
+        if ("HIGH".equals(rel)) return 3;
+        if ("MEDIUM".equals(rel)) return 2;
+        return 1;
+    }
+
+    private static String sanitizeDiagValue(String raw, int maxLen) {
+        if (raw == null) return "";
+        String clean = NativeWebSearchClient.redactSecrets(raw)
+            .replaceAll("[\\p{Cntrl}\\r\\n]+", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        return clean.length() <= maxLen ? clean : clean.substring(0, maxLen) + "...";
+    }
+
+    private static String buildPerUrlRejectionLog(ReviewItem.OnlineCandidate c,
+                                                  List<String> declaredUrls,
+                                                  Map<String, ReviewItem.OnlineEvidence> matchedByCanon,
+                                                  Map<String, ReviewItem.OnlineEvidence> matchedByPlatformKey,
+                                                  long highCount,
+                                                  long mediumDomains) {
+        List<String> perUrlDetails = new ArrayList<>(declaredUrls.size());
+        for (String u : declaredUrls) {
+            String canon = WebSearchClient.canonicalizeUrl(u);
+            String pkey = WebSearchClient.platformEntityKey(u);
+            ReviewItem.OnlineEvidence exact = canon.isEmpty() ? null : matchedByCanon.get(canon);
+            ReviewItem.OnlineEvidence equiv = (exact == null && !pkey.isEmpty()) ? matchedByPlatformKey.get(pkey) : null;
+            String safeUrl = sanitizeDiagValue(u, 180);
+            if (exact != null) {
+                perUrlDetails.add(safeUrl + "->MATCHED(" + exact.getReliability() + ")");
+            } else if (equiv != null) {
+                perUrlDetails.add(safeUrl + "->EQUIV(" + equiv.getReliability() + ","
+                    + sanitizeDiagValue(equiv.getUrl(), 120) + ")");
+            } else {
+                perUrlDetails.add(safeUrl + "->NOT_IN_POOL");
+            }
+        }
+        return "title=\"" + sanitizeDiagValue(c.getTitle(), 120) + '"'
+            + ", declaredUrls=" + declaredUrls.size()
+            + ", matchedInPool=" + c.getSources().size()
+            + ", high=" + highCount
+            + ", mediumDomains=" + mediumDomains
+            + ", urls=" + perUrlDetails;
+    }
+
+    private static String buildCandidateRejectionSummary(ReviewItem.OnlineCandidate c,
+                                                         List<String> declaredUrls,
+                                                         Map<String, ReviewItem.OnlineEvidence> matchedByCanon,
+                                                         Map<String, ReviewItem.OnlineEvidence> matchedByPlatformKey,
+                                                         long highCount,
+                                                         long mediumDomains) {
+        List<String> unmatchedSamples = new ArrayList<>();
+        for (String u : declaredUrls) {
+            String canon = WebSearchClient.canonicalizeUrl(u);
+            String pkey = WebSearchClient.platformEntityKey(u);
+            boolean hit = (!canon.isEmpty() && matchedByCanon.containsKey(canon))
+                || (!pkey.isEmpty() && matchedByPlatformKey.containsKey(pkey));
+            if (!hit && unmatchedSamples.size() < 3) {
+                unmatchedSamples.add(sanitizeDiagValue(u, 160));
+            }
+        }
+        List<String> matchedSummary = new ArrayList<>();
+        for (ReviewItem.OnlineEvidence e : c.getSources()) {
+            if (matchedSummary.size() < 4) {
+                String label = e.getDomain() != null && !e.getDomain().isBlank() ? e.getDomain() : e.getUrl();
+                matchedSummary.add(sanitizeDiagValue(label, 120) + "(" + e.getReliability() + ")");
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("title=\"").append(sanitizeDiagValue(c.getTitle(), 100)).append('"')
+          .append(", declaredUrls=").append(declaredUrls.size())
+          .append(", matchedInPool=").append(c.getSources().size())
+          .append(", high=").append(highCount)
+          .append(", mediumDomains=").append(mediumDomains);
+        if (!matchedSummary.isEmpty()) {
+            sb.append(", matched=").append(matchedSummary);
+        }
+        if (!unmatchedSamples.isEmpty()) {
+            sb.append(", notInPool=").append(unmatchedSamples);
+        }
+        return sb.toString();
+    }
+
+    static class Parsed{boolean needsSecondRound;List<ReviewItem.OnlineCandidate> candidates=new ArrayList<>();List<ReviewItem.OnlineEvidence> clues=new ArrayList<>();List<String> rejectionSummaries=new ArrayList<>();}
     private List<String> strList(JsonObject o, String k) {
         if (o == null || !o.has(k) || !o.get(k).isJsonArray()) return List.of();
         List<String> out = new ArrayList<>();

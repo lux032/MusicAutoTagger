@@ -59,9 +59,9 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
         + "1. NEVER guess from memory or assume the performing artist/album_artist wrote the track.\n"
         + "2. NEVER apply album-level staff/producers to individual tracks unless the page explicitly states it applies to the track (otherwise mark version_match='album_level_only' or leave empty).\n"
         + "3. For Instrumental / Off Vocal / Karaoke tracks, lyricists MUST be [] with status='not_found'.\n"
-        + "4. For Remix / Latin / Acoustic / Live / Alternate versions, NEVER inherit the original version's arrangers; ONLY populate arrangers if the page explicitly credits Arrangement/編曲/アレンジ for THAT exact version (version_match='exact_version').\n"
+        + "4. For Remix / Latin / Acoustic / Live / Alternate / Bonus-disc versions: composers and lyricists belong to the underlying song Work — when original-song credits are attested in the supplied pages/snippets, populate composers.names and lyricists.names with version_match='original_only' and status='probable' (NEVER leave names=[] while attaching valid original-song evidence). For arrangers ONLY, NEVER inherit the original version's arrangers; ONLY populate arrangers if the page explicitly credits Arrangement/編曲/アレンジ for THAT exact version (version_match='exact_version').\n"
         + "5. NEVER put Remixer, Producer, or Mixing/Mastering engineer into arrangers; mention them in notes instead.\n"
-        + "6. Every evidence.url MUST be copied verbatim from the provided pages/snippets, and evidence.quote MUST be a short verbatim excerpt (<=200 chars) from that exact page containing the credited name(s).\n"
+        + "6. Every evidence.url MUST be copied verbatim from the provided pages/snippets, every name in names[] MUST literally appear in evidence.quote (keep the attested spelling if only a foreign/romanized source is present), and evidence.quote MUST be a short verbatim excerpt (<=200 chars) from that exact page containing the credited name(s).\n"
         + "7. If two independent reliable sources disagree on names for the same role, set status='conflict', leave names=[], and list each conflicting option in candidates[].\n"
         + "Return ONLY one JSON object:\n"
         + "{\"tracks\":[{\"index\":number,\"title\":string,\"version_type\":\"original|remix|alternate_arrangement|live|acoustic|instrumental|other\","
@@ -377,8 +377,11 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             userPrompt.append("\nTRACKS TO EXTRACT:\n");
             for (int i = 0; i < targetTracks.size(); i++) {
                 ReviewItem.OnlineTrack t = targetTracks.get(i);
-                userPrompt.append(i + 1).append(". index=").append(i + 1)
-                    .append(" title=\"").append(sanitizeUntrusted(nz(t.getTitle()))).append("\"")
+                userPrompt.append(i + 1).append(". index=").append(i + 1);
+                if (t.getMediumTitle() != null && !t.getMediumTitle().isBlank()) {
+                    userPrompt.append(" disc_title=\"").append(sanitizeUntrusted(t.getMediumTitle().trim())).append("\"");
+                }
+                userPrompt.append(" title=\"").append(sanitizeUntrusted(nz(t.getTitle()))).append("\"")
                     .append(" artist=\"").append(sanitizeUntrusted(nz(t.getArtist()))).append("\"");
                 MusicMetadata hint = lookupBaseCredit(t, localHints);
                 String hintText = formatLocalHintSummary(hint);
@@ -468,8 +471,11 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             // 先在一个临时副本上执行确定性核验，再按只增不降策略合并进已有已核验结果
             ReviewItem.OnlineTrack probe = new ReviewItem.OnlineTrack();
             probe.setTitle(target.getTitle());
+            probe.setMediumTitle(target.getMediumTitle());
+            probe.setArtist(target.getArtist());
             probe.setCreditDetail(incoming);
-            CreditEvidenceVerifier.verifyTrack(probe, artist, allFetchedPages, allCitationPool, false, applyProbable);
+            String trackHint = (target.getArtist() != null && !target.getArtist().isBlank()) ? target.getArtist() : artist;
+            CreditEvidenceVerifier.verifyTrack(probe, trackHint, allFetchedPages, allCitationPool, false, applyProbable);
 
             ReviewItem.TrackCreditDetail verifiedIncoming = probe.getCreditDetail();
             ReviewItem.TrackCreditDetail existing = target.getCreditDetail();
@@ -574,7 +580,13 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             String vt = d != null && d.getVersionType() != null ? d.getVersionType() : "original";
             JsonObject to = new JsonObject();
             to.addProperty("index", i + 1);
+            if (t.getMediumTitle() != null && !t.getMediumTitle().isBlank()) {
+                to.addProperty("disc_title", t.getMediumTitle().trim());
+            }
             to.addProperty("title", nz(t.getTitle()));
+            if (t.getArtist() != null && !t.getArtist().isBlank()) {
+                to.addProperty("artist", t.getArtist().trim());
+            }
             to.addProperty("version_type", vt);
 
             JsonObject confirmed = new JsonObject();
@@ -612,11 +624,12 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             confirmed.addProperty(role, "already_in_local_or_musicbrainz");
             return;
         }
-        if ("lyricists".equals(role) && CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), versionType)) {
+        if ("lyricists".equals(role) && CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), versionType, t.getMediumTitle())) {
             confirmed.addProperty(role, "not_applicable_instrumental");
             return;
         }
-        boolean isAlt = CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), versionType);
+        boolean isAlt = CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), versionType)
+            || CreditEvidenceVerifier.isAltVersionTrack(t.getMediumTitle(), null);
         if (field != null && field.getStatus() != null) {
             if (field.getStatus() == ReviewItem.CreditStatus.VERIFIED) {
                 confirmed.addProperty(role, "VERIFIED: " + String.join(", ", field.getNames()));
@@ -695,7 +708,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             MusicMetadata h = lookupBaseCredit(t, localHints);
             if (h == null) continue;
             MusicMetadata base = lookupBaseCredit(t, baseCredits);
-            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), null);
+            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), null, t.getMediumTitle());
             if (!hasRoleInMetadata(base, "composers")) {
                 String name = firstNonEmptyName(h.getComposers(), h.getComposer());
                 if (name != null) return name;
@@ -896,7 +909,7 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             MusicMetadata base = lookupBaseCredit(t, baseCredits);
             ReviewItem.TrackCreditDetail d = t.getCreditDetail();
             String vt = d != null && d.getVersionType() != null ? d.getVersionType() : "original";
-            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), vt);
+            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), vt, t.getMediumTitle());
             if (!inst && !hasBaseRole(base, "lyricists") && !isRoleVerified(d == null ? null : d.getLyricists())) {
                 return true;
             }
@@ -918,8 +931,9 @@ public class TrackCreditEnrichmentService implements AutoCloseable {
             MusicMetadata base = lookupBaseCredit(t, baseCredits);
             ReviewItem.TrackCreditDetail d = t.getCreditDetail();
             String vt = d != null && d.getVersionType() != null ? d.getVersionType() : "original";
-            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), vt);
-            boolean alt = CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), vt);
+            boolean inst = CreditEvidenceVerifier.isInstrumentalTrack(t.getTitle(), vt, t.getMediumTitle());
+            boolean alt = CreditEvidenceVerifier.isAltVersionTrack(t.getTitle(), vt)
+                || CreditEvidenceVerifier.isAltVersionTrack(t.getMediumTitle(), null);
 
             if (!inst && !hasBaseRole(base, "lyricists")
                     && !isRoleSatisfied(d == null ? null : d.getLyricists(), alt && applyProbable)) {

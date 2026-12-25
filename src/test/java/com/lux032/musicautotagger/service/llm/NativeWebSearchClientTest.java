@@ -182,4 +182,27 @@ class NativeWebSearchClientTest {
         assertEquals(1, modelErrBodies.size());
         assertFalse(thrown.getMessage().contains("sk-secret123456789"), "Secrets must be redacted from error messages");
     }
+
+    @Test
+    void respectsDynamicMaxOutputTokensOverrideWithoutLoweringConfiguredFloor() throws Exception {
+        config.setLlmWebSearchMaxTokens(4000);
+        List<JsonObject> sentBodies = new ArrayList<>();
+        NativeWebSearchClient client = new NativeWebSearchClient(config) {
+            @Override
+            JsonObject send(String url, String key, String provider, JsonObject body) {
+                sentBodies.add(body.deepCopy());
+                return gson.fromJson("{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\"}]}]}", JsonObject.class);
+            }
+        };
+
+        client.sendOpenAiWithFallback("https://example.com/v1/responses", "k", "gpt-6-luna", "sys", "usr", 0);
+        client.sendOpenAiWithFallback("https://example.com/v1/responses", "k", "gpt-6-luna", "sys", "usr", 2500);
+        client.sendOpenAiWithFallback("https://example.com/v1/responses", "k", "gpt-6-luna", "sys", "usr", 8850);
+        client.sendOpenAiWithFallback("https://example.com/v1/responses", "k", "gpt-6-luna", "sys", "usr", 99999);
+
+        assertEquals(4000, sentBodies.get(0).get("max_output_tokens").getAsInt());
+        assertEquals(4000, sentBodies.get(1).get("max_output_tokens").getAsInt(), "Must not drop below configured baseline");
+        assertEquals(8850, sentBodies.get(2).get("max_output_tokens").getAsInt(), "Must apply dynamic higher token ceiling");
+        assertEquals(32000, sentBodies.get(3).get("max_output_tokens").getAsInt(), "Must clamp to hard safety ceiling");
+    }
 }

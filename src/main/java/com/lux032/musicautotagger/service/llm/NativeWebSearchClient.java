@@ -64,7 +64,14 @@ public class NativeWebSearchClient implements WebSearchClient {
     @Override
     public SearchResponse search(String systemPrompt, String userPrompt, ProgressListener progress)
             throws LlmClient.LlmException {
+        return search(systemPrompt, userPrompt, progress, 0);
+    }
+
+    @Override
+    public SearchResponse search(String systemPrompt, String userPrompt, ProgressListener progress,
+                                 int maxOutputTokensOverride) throws LlmClient.LlmException {
         Exception last = null;
+        int effectiveMaxTokens = resolveEffectiveMaxOutputTokens(maxOutputTokensOverride);
         List<LlmEndpoint> endpoints = searchEndpoints();
         int totalEndpoints = endpoints.size();
         for (int i = 0; i < totalEndpoints; i++) {
@@ -86,8 +93,8 @@ public class NativeWebSearchClient implements WebSearchClient {
                     i + 1, totalEndpoints, attempt + 1, model);
                 try {
                     return "anthropic".equals(provider)
-                        ? callAnthropic(i, url, key, model, systemPrompt, userPrompt)
-                        : callOpenAi(i, url, key, model, systemPrompt, userPrompt);
+                        ? callAnthropic(i, url, key, model, systemPrompt, userPrompt, effectiveMaxTokens)
+                        : callOpenAi(i, url, key, model, systemPrompt, userPrompt, effectiveMaxTokens);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new LlmClient.LlmException("interrupted", interrupted);
@@ -113,6 +120,14 @@ public class NativeWebSearchClient implements WebSearchClient {
         throw new LlmClient.LlmException("llm.web.search.unavailable: " + (last == null ? "unknown" : last.getMessage()), last);
     }
 
+    int resolveEffectiveMaxOutputTokens(int maxOutputTokensOverride) {
+        int configured = config == null ? 4000 : Math.max(256, config.getLlmWebSearchMaxTokens());
+        if (maxOutputTokensOverride <= 0) {
+            return configured;
+        }
+        return Math.min(32000, Math.max(configured, maxOutputTokensOverride));
+    }
+
     private void notifyProgress(ProgressListener progress, String stage, int current, int total, int attempt, String detail) {
         if (progress != null) {
             try {
@@ -124,10 +139,10 @@ public class NativeWebSearchClient implements WebSearchClient {
     }
 
     private SearchResponse callOpenAi(int index, String configuredUrl, String key, String model,
-                                      String systemPrompt, String userPrompt) throws Exception {
+                                      String systemPrompt, String userPrompt, int maxOutputTokens) throws Exception {
         String url = configuredUrl.contains("/responses") ? configuredUrl
             : configuredUrl.replaceAll("/chat/completions/?$", "/responses");
-        JsonObject json = sendOpenAiWithFallback(url, key, model, systemPrompt, userPrompt);
+        JsonObject json = sendOpenAiWithFallback(url, key, model, systemPrompt, userPrompt, maxOutputTokens);
         return parseOpenAiResponse(index, model, json);
     }
 
@@ -138,7 +153,13 @@ public class NativeWebSearchClient implements WebSearchClient {
      */
     JsonObject sendOpenAiWithFallback(String url, String key, String model,
                                       String systemPrompt, String userPrompt) throws Exception {
-        JsonObject fullBody = buildOpenAiRequestBody(model, systemPrompt, userPrompt, true, true);
+        return sendOpenAiWithFallback(url, key, model, systemPrompt, userPrompt, 0);
+    }
+
+    JsonObject sendOpenAiWithFallback(String url, String key, String model,
+                                      String systemPrompt, String userPrompt, int maxOutputTokensOverride) throws Exception {
+        int maxTokens = resolveEffectiveMaxOutputTokens(maxOutputTokensOverride);
+        JsonObject fullBody = buildOpenAiRequestBody(model, systemPrompt, userPrompt, true, true, maxTokens);
         BadRequestException firstErr;
         try {
             return send(url, key, null, fullBody);
@@ -154,27 +175,34 @@ public class NativeWebSearchClient implements WebSearchClient {
 
         if (mentionsInc && !mentionsCtx) {
             log.warn("OpenAI /v1/responses 拒绝 include 参数（{}），仅移除 include 重试", firstErr.getMessage());
-            return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, true, false));
+            return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, true, false, maxTokens));
         }
         if (mentionsCtx && !mentionsInc) {
             log.warn("OpenAI /v1/responses 拒绝 search_context_size 参数（{}），移除后重试", firstErr.getMessage());
             try {
-                return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, false, true));
+                return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, false, true, maxTokens));
             } catch (BadRequestException secondErr) {
                 if (secondErr.isNonExtensionClientError()) {
                     throw secondErr;
                 }
                 log.warn("OpenAI /v1/responses 仍拒绝 include 参数（{}），回退到基础 web_search_preview 报文", secondErr.getMessage());
-                return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, false, false));
+                return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, false, false, maxTokens));
             }
         }
         // 网关未明确指明具体参数名，或同时拒绝两项扩展参数：一次性回退到基础报文重试一次
         log.warn("OpenAI /v1/responses 拒绝扩展参数（{}），单次降级为基础 web_search_preview 报文重试", firstErr.getMessage());
-        return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, false, false));
+        return send(url, key, null, buildOpenAiRequestBody(model, systemPrompt, userPrompt, false, false, maxTokens));
     }
 
     JsonObject buildOpenAiRequestBody(String model, String systemPrompt, String userPrompt,
                                       boolean includeContextSize, boolean includeActionSources) {
+        return buildOpenAiRequestBody(model, systemPrompt, userPrompt, includeContextSize, includeActionSources,
+            resolveEffectiveMaxOutputTokens(0));
+    }
+
+    JsonObject buildOpenAiRequestBody(String model, String systemPrompt, String userPrompt,
+                                      boolean includeContextSize, boolean includeActionSources,
+                                      int maxOutputTokens) {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.addProperty("instructions", systemPrompt);
@@ -193,7 +221,7 @@ public class NativeWebSearchClient implements WebSearchClient {
             include.add("web_search_call.action.sources");
             body.add("include", include);
         }
-        body.addProperty("max_output_tokens", config.getLlmWebSearchMaxTokens());
+        body.addProperty("max_output_tokens", maxOutputTokens > 0 ? maxOutputTokens : resolveEffectiveMaxOutputTokens(0));
         return body;
     }
 
@@ -258,10 +286,10 @@ public class NativeWebSearchClient implements WebSearchClient {
     }
 
     private SearchResponse callAnthropic(int index, String url, String key, String model,
-                                         String systemPrompt, String userPrompt) throws Exception {
+                                         String systemPrompt, String userPrompt, int maxOutputTokens) throws Exception {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
-        body.addProperty("max_tokens", config.getLlmWebSearchMaxTokens());
+        body.addProperty("max_tokens", maxOutputTokens > 0 ? maxOutputTokens : resolveEffectiveMaxOutputTokens(0));
         body.addProperty("system", systemPrompt);
         JsonArray tools = new JsonArray();
         JsonObject tool = new JsonObject();
@@ -362,7 +390,7 @@ public class NativeWebSearchClient implements WebSearchClient {
         return "upstream_error";
     }
 
-    static String redactSecrets(String raw) {
+    public static String redactSecrets(String raw) {
         if (raw == null) return "";
         return raw
             .replaceAll("(?i)(bearer\\s+)[a-z0-9._\\-]{8,}", "$1***")

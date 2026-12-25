@@ -66,8 +66,83 @@ class WebSearchClientReliabilityAndUrlTest {
         assertEquals("LOW", WebSearchClient.SourceReliability.of("fake-ototoy.example.com"));
         assertEquals("LOW", WebSearchClient.SourceReliability.of("not-vgmdb.net"));
         assertEquals("LOW", WebSearchClient.SourceReliability.of("prtimes.jp.evil.org"));
+        assertEquals("LOW", WebSearchClient.SourceReliability.of("fake-sonymusic.co.jp.evil.org"));
         assertEquals("LOW", WebSearchClient.SourceReliability.of(""));
         assertEquals("LOW", WebSearchClient.SourceReliability.of(null));
+
+        // 厂牌官网与补齐平台 -> HIGH；权威日系官媒通稿 -> MEDIUM（与 classifySourceType 共用注册表）
+        assertEquals("HIGH", WebSearchClient.SourceReliability.of("www.sonymusic.co.jp"));
+        assertEquals("HIGH", WebSearchClient.SourceReliability.of("avex.jp"));
+        assertEquals("HIGH", WebSearchClient.SourceReliability.of("lantis.jp"));
+        assertEquals("HIGH", WebSearchClient.SourceReliability.of("hololivepro.com"));
+        assertEquals("HIGH", WebSearchClient.SourceReliability.of("tidal.com"));
+        assertEquals("HIGH", WebSearchClient.SourceReliability.of("deezer.com"));
+        assertEquals("MEDIUM", WebSearchClient.SourceReliability.of("en.skream.jp"));
+        assertEquals("MEDIUM", WebSearchClient.SourceReliability.of("e.usen.com"));
+        assertEquals("MEDIUM", WebSearchClient.SourceReliability.of("encore.usen.com"));
+        assertEquals("MEDIUM", WebSearchClient.SourceReliability.of("lisani.jp"));
+        assertEquals("MEDIUM", WebSearchClient.SourceReliability.of("billboard-japan.com"));
+        assertEquals("MEDIUM", WebSearchClient.SourceReliability.of("thefirsttimes.jp"));
+    }
+
+    @Test
+    void stripsUtaNetDisplayParamsAndExtractsPlatformEntityKeys() {
+        // Uta-Net ?target=kashi 归并为同一规范化 URL
+        assertEquals(
+            WebSearchClient.canonicalizeUrl("https://www.uta-net.com/song/366918/"),
+            WebSearchClient.canonicalizeUrl("https://www.uta-net.com/song/366918/?target=kashi")
+        );
+        // 非 Uta-Net 站点的 target 参数不得被误删
+        assertNotEquals(
+            WebSearchClient.canonicalizeUrl("https://example.com/song/366918/"),
+            WebSearchClient.canonicalizeUrl("https://example.com/song/366918/?target=kashi")
+        );
+
+        // Apple Music 跨地区、有无 slug 均映射到同一专辑实体键；不同 ID 或单曲 ?i= 不误匹配
+        assertEquals("apple:album:6850084964",
+            WebSearchClient.platformEntityKey("https://music.apple.com/us/album/tribute-to-khaos/6850084964"));
+        assertEquals("apple:album:6850084964",
+            WebSearchClient.platformEntityKey("https://music.apple.com/jp/album/tribute-to-khaos/6850084964"));
+        assertEquals("apple:album:6850084964",
+            WebSearchClient.platformEntityKey("https://music.apple.com/gb/album/6850084964"));
+        assertNotEquals(
+            WebSearchClient.platformEntityKey("https://music.apple.com/us/album/tribute-to-khaos/6850084964"),
+            WebSearchClient.platformEntityKey("https://music.apple.com/us/album/tribute-to-khaos/9999999999")
+        );
+        assertEquals("apple:song:1234567890",
+            WebSearchClient.platformEntityKey("https://music.apple.com/jp/album/tribute-to-khaos/6850084964?i=1234567890"));
+
+        // Spotify / YouTube / OTOTOY / Mora / Discogs / VGMdb / VocaDB / Uta-Net
+        assertEquals("spotify:album:4WrSNKpGe8BnqLhLMMtcAu",
+            WebSearchClient.platformEntityKey("https://open.spotify.com/intl-ja/album/4WrSNKpGe8BnqLhLMMtcAu"));
+        assertEquals("youtube:video:DeAD2b1x3tQ",
+            WebSearchClient.platformEntityKey("https://www.youtube.com/watch?v=DeAD2b1x3tQ"));
+        assertEquals("youtube:video:DeAD2b1x3tQ",
+            WebSearchClient.platformEntityKey("https://youtu.be/DeAD2b1x3tQ?si=abcdef"));
+        assertEquals("ototoy:p:4616822",
+            WebSearchClient.platformEntityKey("https://ototoy.jp/_/default/p/4616822/"));
+        assertEquals("mora:package:43000001/4547366855388",
+            WebSearchClient.platformEntityKey("https://mora.jp/package/43000001/4547366855388/"));
+        assertEquals("discogs:release:1234567",
+            WebSearchClient.platformEntityKey("https://www.discogs.com/ja/release/1234567-Some-Album"));
+        assertEquals("vgmdb:album:98765",
+            WebSearchClient.platformEntityKey("https://vgmdb.net/album/98765"));
+        assertEquals("vocadb:album:54321",
+            WebSearchClient.platformEntityKey("https://vocadb.net/Al/54321"));
+        assertEquals("utanet:song:366918",
+            WebSearchClient.platformEntityKey("https://sp.uta-net.com/song/366918/?target=kashi"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://www.sonymusic.co.jp/artist/tk_from_sigure/discography/AIXX03058B00Z"));
+
+        // 安全边界：拒收非标端口、路径遍历、歧义/大小写错乱查询参数与非法 Apple i 参数
+        assertEquals("", WebSearchClient.platformEntityKey("https://music.apple.com:8443/us/album/tribute-to-khaos/6850084964"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://www.discogs.com/release/123-title/../../release/456-other"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://www.discogs.com/release/123-title/%2e%2e/456"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://www.youtube.com/watch?V=DeAD2b1x3tQ&v=OtherVid123"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://www.youtube.com/watch?v=DeAD2b1x3tQ&v=OtherVid123"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://www.youtube.com/watch?V=DeAD2b1x3tQ"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://music.apple.com/us/album/tribute-to-khaos/6850084964?i=notanumber"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://music.apple.com/us/album/tribute-to-khaos/6850084964?I=1234567890"));
+        assertEquals("", WebSearchClient.platformEntityKey("https://music.apple.com/us/album/tribute-to-khaos/6850084964?i=111&i=222"));
     }
 
     @Test

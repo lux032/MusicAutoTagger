@@ -786,4 +786,99 @@ class MusicBrainzCreditsEnrichmentServiceTest {
         assertEquals(2, retryEv.citations());
         assertEquals(50, retryEv.percent());
     }
+
+    @Test
+    void forwardsMultiDiscMediumTitleEditionAndPerTrackArtistToNativeCreditsPrompt() throws Exception {
+        MusicConfig cfg = newConfig(tempDir);
+        cfg.setReleaseCountryPriority(List.of("JP", "US"));
+        Path outAlbum = Files.createDirectories(tempDir.resolve("output/星街すいせい/だって僕は"));
+        Path f1 = Files.writeString(outAlbum.resolve("2.01.flac"), "a1");
+        Path f2 = Files.writeString(outAlbum.resolve("2.06.flac"), "a2");
+
+        MusicBrainzClient.ReleaseTrackDetail t1 = new MusicBrainzClient.ReleaseTrackDetail(
+            2, 1, "1", "66666666-6666-4666-8666-666666666611", REC_1, "ビビデバ", 180_000L,
+            "星街すいせい", List.of("星街すいせい"), null, null, null,
+            List.of(), List.of(), List.of(),
+            List.of(), List.of(), List.of(), true, "C,L,A");
+        MusicBrainzClient.ReleaseTrackDetail t2 = new MusicBrainzClient.ReleaseTrackDetail(
+            2, 6, "6", "66666666-6666-4666-8666-666666666616", REC_2, "夜を待つよ", 220_000L,
+            "Midnight Grand Orchestra", List.of("Midnight Grand Orchestra"), null, null, null,
+            List.of(), List.of(), List.of(),
+            List.of(), List.of(), List.of(), true, "C,L,A");
+        MusicBrainzClient.ReleaseDetail detail = new MusicBrainzClient.ReleaseDetail(
+            REL_ID, RG_ID, "だって僕は", "完全生産限定盤", "official", "2026-12-09", "JP", null, null, "single",
+            List.of(), false, "星街すいせい", List.of("星街すいせい"), null, null, null,
+            "Label", null, null, null, 2,
+            List.of(new MusicBrainzClient.ReleaseMediumDetail(
+                2, "CD", "8TH ANNIVERSARY ACOUSTIC LIVE", 2, List.of(t1, t2))));
+
+        MusicBrainzClient mbClient = new MusicBrainzClient(cfg) {
+            @Override
+            public Optional<ReleaseDetail> getFullReleaseWithTracklist(String rawReleaseId) {
+                return REL_ID.equals(rawReleaseId) ? Optional.of(detail) : Optional.empty();
+            }
+        };
+
+        List<String> capturedSystems = new ArrayList<>();
+        List<String> capturedPrompts = new ArrayList<>();
+        WebSearchClient stubNative = new WebSearchClient() {
+            @Override public boolean hasEnabledEndpoint() { return true; }
+            @Override public String name() { return "native"; }
+            @Override public SearchResponse search(String sys, String usr) { return search(sys, usr, null, 0); }
+            @Override
+            public SearchResponse search(String sys, String usr, ProgressListener progress, int maxTokens) {
+                capturedSystems.add(sys);
+                capturedPrompts.add(usr);
+                SearchResponse resp = new SearchResponse();
+                resp.setProvider("openai");
+                resp.setModel("gpt-6-luna");
+                resp.addCitation(Citation.of("https://www.uta-net.com/song/366918/", "Uta-Net", null, true));
+                resp.setText("""
+                    {"tracks":[
+                      {"disc":2,"track":1,"title":"ビビデバ","version_type":"live","credit_detail":{
+                        "composers":{"names":["ツミキ"],"status":"probable","evidence":[{"url":"https://www.uta-net.com/song/366918/","quote":"作曲：ツミキ","version_match":"original_only"}]},
+                        "lyricists":{"names":["ツミキ"],"status":"probable","evidence":[{"url":"https://www.uta-net.com/song/366918/","quote":"作詞：ツミキ","version_match":"original_only"}]},
+                        "arrangers":{"names":["ツミキ"],"status":"probable","evidence":[{"url":"https://www.uta-net.com/song/366918/","quote":"編曲：ツミキ","version_match":"original_only"}]}
+                      }},
+                      {"disc":2,"track":6,"title":"夜を待つよ","version_type":"live","credit_detail":{
+                        "composers":{"names":["TAKU INOUE"],"status":"probable","evidence":[{"url":"https://www.uta-net.com/song/366918/","quote":"作曲：TAKU INOUE","version_match":"original_only"}]},
+                        "lyricists":{"names":["星街すいせい"],"status":"probable","evidence":[{"url":"https://www.uta-net.com/song/366918/","quote":"作詞：星街すいせい","version_match":"original_only"}]},
+                        "arrangers":{"names":[],"status":"not_found","evidence":[]}
+                      }}
+                    ]}
+                    """);
+                return resp;
+            }
+        };
+
+        OnlineIdentificationService realOnline = new OnlineIdentificationService(cfg, null, null, null, null, stubNative);
+        MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
+        MusicBrainzCreditsEnrichmentService svc = new MusicBrainzCreditsEnrichmentService(
+            cfg, mbClient, null, null, realOnline, store);
+
+        var req = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+            REL_ID, outAlbum.toString(), "だって僕は",
+            List.of(
+                new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(f1.toString(), f1.toString(), REC_1, "ビビデバ", "C,L,A"),
+                new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(f2.toString(), f2.toString(), REC_2, "夜を待つよ", "C,L,A")),
+            false);
+        var res = svc.enrich(req, null);
+
+        assertEquals(1, capturedPrompts.size(), "两首现场曲词曲均在首轮满足后应早停（不因缺现场编曲触发多余补漏）");
+        assertFalse(capturedSystems.get(0).contains("five candidates"), "应使用专用幕后系统提示而非专辑候选系统提示");
+        String p0 = capturedPrompts.get(0);
+        assertTrue(p0.contains("EDITION / DISAMBIGUATION: 完全生産限定盤"));
+        assertTrue(p0.contains("disc_title=\"8TH ANNIVERSARY ACOUSTIC LIVE\""));
+        assertTrue(p0.contains("artist=\"Midnight Grand Orchestra\""));
+        assertTrue(p0.contains("LIVE / ACOUSTIC / BONUS DISC RULE"));
+        assertTrue(p0.contains("PREFERRED SOURCE LANGUAGE / REGION: JP"));
+
+        MbContributionItem.ContributionTrack ct1 = res.item().getDraft().getTracks().get(0);
+        assertEquals(List.of("ツミキ"), ct1.getComposers());
+        assertEquals(List.of("ツミキ"), ct1.getLyricists());
+        assertTrue(ct1.getArrangers().isEmpty(), "现场不插电碟必须阻断原版编曲继承");
+        MbContributionItem.ContributionTrack ct2 = res.item().getDraft().getTracks().get(1);
+        assertEquals(List.of("TAKU INOUE"), ct2.getComposers());
+        assertEquals(List.of("星街すいせい"), ct2.getLyricists());
+    }
 }

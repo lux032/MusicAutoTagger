@@ -61,6 +61,18 @@ public class WebPageFetcher implements AutoCloseable {
         Pattern.compile("^(https?://(?:www\\.)?uta-net\\.com/song/\\d+)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern YT_VIDEO_DETAILS_KEY =
         Pattern.compile("\"videoDetails\"\\s*:\\s*\\{");
+    private static final Pattern YT_SECONDARY_INFO_KEY =
+        Pattern.compile("\"videoSecondaryInfoRenderer\"\\s*:\\s*\\{");
+    private static final Pattern YT_MICROFORMAT_KEY =
+        Pattern.compile("\"playerMicroformatRenderer\"\\s*:\\s*\\{");
+    private static final Pattern YT_ATTRIBUTED_DESC_KEY =
+        Pattern.compile("\"attributedDescription\"\\s*:\\s*\\{");
+    private static final Pattern HTML_TITLE_PATTERN =
+        Pattern.compile("(?is)<title[^>]*>([^<]{1,500})</title>");
+    private static final Pattern OG_TITLE_PATTERN =
+        Pattern.compile("(?is)<meta\\s+[^>]{0,200}property\\s*=\\s*[\"']og:title[\"'][^>]{0,200}content\\s*=\\s*[\"']([^\"']{1,500})[\"']");
+    private static final int MAX_YT_CANDIDATE_SCANS = 16;
+    private static final int MAX_YT_CUMULATIVE_SCAN_CHARS = 400_000;
     private static final Pattern CHARSET_PATTERN =
         Pattern.compile("(?i)charset\\s*=\\s*[\"']?([a-z0-9._-]+)");
     public static final Pattern MB_ARTIST_URL_PATTERN = Pattern.compile(
@@ -587,47 +599,192 @@ public class WebPageFetcher implements AutoCloseable {
         return clean.isEmpty() ? null : clean;
     }
 
-    /** 定位同一 videoDetails JSON 对象，同步提取 title / author / shortDescription，避免全局正则错配。 */
+    /**
+     * 提取 YouTube 视频标题、频道名与简介（有界累计扫描，严禁全局跨对象拼接频道归属）：
+     * 1. 遍历有界个数的 {@code "videoDetails":{...}} 跳过无 {@code shortDescription} 的 overlay 对象；
+     * 2. 遍历 {@code "videoSecondaryInfoRenderer":{...}} 在同一对象内同步提取当前视频的
+     *    {@code owner.videoOwnerRenderer.title} 与 {@code attributedDescription.content}；
+     * 3. 遍历 {@code "playerMicroformatRenderer":{...}} 同步提取 {@code ownerChannelName} 与 {@code description.simpleText}；
+     * 4. 兜底提取独立的 {@code "attributedDescription":{"content":"..."}}，此时**不**伪造/全局猜测频道名，
+     *    避免将无关频道误归属给当前视频或把粉丝搬运视频升级为官方权威来源。
+     */
     static String extractYouTubeDescription(String html) {
         if (html == null || html.isEmpty()) {
             return null;
         }
-        Matcher m = YT_VIDEO_DETAILS_KEY.matcher(html);
-        if (!m.find()) {
-            return null;
+        int[] scanBudget = { MAX_YT_CUMULATIVE_SCAN_CHARS };
+
+        // 1. 经典 playerResponse.videoDetails（同对象含 title / author / shortDescription）
+        String fromVideoDetails = scanJsonObjects(html, YT_VIDEO_DETAILS_KEY, 200_000, scanBudget, obj -> {
+            String desc = jsonStr(obj, "shortDescription");
+            if (desc == null || desc.isBlank()) return null;
+            return formatYouTubeExtracted(jsonStr(obj, "title"), jsonStr(obj, "author"), desc);
+        });
+        if (fromVideoDetails != null) {
+            return fromVideoDetails;
         }
-        int braceStart = html.indexOf('{', m.start());
-        if (braceStart < 0) {
-            return null;
+
+        // 2. 现代 ytInitialData.videoSecondaryInfoRenderer（同对象封装当前视频 owner 与 attributedDescription）
+        String fromSecondary = scanJsonObjects(html, YT_SECONDARY_INFO_KEY, 160_000, scanBudget, obj -> {
+            if (!obj.has("attributedDescription") || !obj.get("attributedDescription").isJsonObject()) {
+                return null;
+            }
+            String content = jsonStr(obj.getAsJsonObject("attributedDescription"), "content");
+            if (content == null || content.isBlank()) {
+                return null;
+            }
+            String ownerChannel = extractSecondaryOwnerChannel(obj);
+            return formatYouTubeExtracted(extractYouTubePageTitle(html), ownerChannel, content);
+        });
+        if (fromSecondary != null) {
+            return fromSecondary;
         }
-        String jsonSlice = extractBalancedJsonObject(html, braceStart, 200_000);
-        if (jsonSlice == null) {
-            return null;
-        }
-        try {
-            JsonObject details = GSON.fromJson(jsonSlice, JsonObject.class);
-            if (details == null) return null;
-            String desc = jsonStr(details, "shortDescription");
+
+        // 3. playerMicroformatRenderer（同对象封装 ownerChannelName / title / description）
+        String fromMicroformat = scanJsonObjects(html, YT_MICROFORMAT_KEY, 80_000, scanBudget, obj -> {
+            String desc = extractSimpleText(obj, "description");
             if (desc == null || desc.isBlank()) {
                 return null;
             }
-            StringBuilder sb = new StringBuilder();
-            String title = jsonStr(details, "title");
-            if (title != null && !title.isBlank()) sb.append("YT_TITLE: ").append(title).append('\n');
-            String author = jsonStr(details, "author");
-            if (author != null && !author.isBlank()) sb.append("YT_CHANNEL: ").append(author).append('\n');
-            sb.append("YT_DESCRIPTION:\n").append(desc);
-            return sb.toString();
-        } catch (Exception ignored) {
-            return null;
+            String title = extractSimpleText(obj, "title");
+            if (title == null || title.isBlank()) {
+                title = extractYouTubePageTitle(html);
+            }
+            String owner = jsonStr(obj, "ownerChannelName");
+            return formatYouTubeExtracted(title, owner, desc);
+        });
+        if (fromMicroformat != null) {
+            return fromMicroformat;
         }
+
+        // 4. 独立 attributedDescription 兜底（无可靠归属频道，严禁从全局 HTML 拼凑频道名）
+        return scanJsonObjects(html, YT_ATTRIBUTED_DESC_KEY, 100_000, scanBudget, obj -> {
+            String content = jsonStr(obj, "content");
+            if (content == null || content.isBlank()) {
+                return null;
+            }
+            return formatYouTubeExtracted(extractYouTubePageTitle(html), null, content);
+        });
     }
 
-    private static String extractBalancedJsonObject(String text, int startIdx, int maxChars) {
+    private static String scanJsonObjects(String html, Pattern keyPattern, int perObjectMaxChars,
+                                          int[] remainingBudget,
+                                          java.util.function.Function<JsonObject, String> extractor) {
+        if (remainingBudget[0] <= 0) {
+            return null;
+        }
+        Matcher m = keyPattern.matcher(html);
+        int pos = 0;
+        int candidates = 0;
+        while (pos < html.length() && candidates < MAX_YT_CANDIDATE_SCANS && remainingBudget[0] > 0
+                && m.find(pos)) {
+            candidates++;
+            int braceStart = html.indexOf('{', m.start());
+            if (braceStart < 0) {
+                break;
+            }
+            int limitChars = Math.min(perObjectMaxChars, remainingBudget[0]);
+            BalancedSlice slice = extractBalancedJsonSlice(html, braceStart, limitChars);
+            remainingBudget[0] -= slice.scannedChars();
+            // 推进游标至已消费或已扫描区域之后，杜绝重叠嵌套畸形页面引发二次方扫描
+            pos = Math.max(m.end(), slice.nextPos());
+            if (slice.json() == null) {
+                continue;
+            }
+            try {
+                JsonObject obj = GSON.fromJson(slice.json(), JsonObject.class);
+                if (obj == null) continue;
+                String extracted = extractor.apply(obj);
+                if (extracted != null) {
+                    return extracted;
+                }
+            } catch (Exception ignored) {
+                // 单对象解析失败时继续扫描后续候选
+            }
+        }
+        return null;
+    }
+
+    private static String extractSecondaryOwnerChannel(JsonObject secondaryInfo) {
+        if (secondaryInfo == null || !secondaryInfo.has("owner") || !secondaryInfo.get("owner").isJsonObject()) {
+            return null;
+        }
+        JsonObject owner = secondaryInfo.getAsJsonObject("owner");
+        if (!owner.has("videoOwnerRenderer") || !owner.get("videoOwnerRenderer").isJsonObject()) {
+            return null;
+        }
+        JsonObject vor = owner.getAsJsonObject("videoOwnerRenderer");
+        if (!vor.has("title") || !vor.get("title").isJsonObject()) {
+            return null;
+        }
+        JsonObject titleObj = vor.getAsJsonObject("title");
+        String simple = jsonStr(titleObj, "simpleText");
+        if (simple != null && !simple.isBlank()) {
+            return simple.trim();
+        }
+        if (titleObj.has("runs") && titleObj.get("runs").isJsonArray()) {
+            for (var el : titleObj.getAsJsonArray("runs")) {
+                if (el != null && el.isJsonObject()) {
+                    String txt = jsonStr(el.getAsJsonObject(), "text");
+                    if (txt != null && !txt.isBlank()) {
+                        return txt.trim();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String extractSimpleText(JsonObject parent, String key) {
+        if (parent == null || !parent.has(key)) return null;
+        var el = parent.get(key);
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            return el.getAsString();
+        }
+        if (el.isJsonObject()) {
+            return jsonStr(el.getAsJsonObject(), "simpleText");
+        }
+        return null;
+    }
+
+    private static String formatYouTubeExtracted(String title, String channel, String desc) {
+        StringBuilder sb = new StringBuilder();
+        if (title != null && !title.isBlank()) {
+            sb.append("YT_TITLE: ").append(title.trim()).append('\n');
+        }
+        if (channel != null && !channel.isBlank()) {
+            sb.append("YT_CHANNEL: ").append(channel.trim()).append('\n');
+        }
+        sb.append("YT_DESCRIPTION:\n").append(desc);
+        return sb.toString();
+    }
+
+    private static String extractYouTubePageTitle(String html) {
+        int headLimit = Math.min(html.length(), 64_000);
+        String head = html.substring(0, headLimit);
+        Matcher og = OG_TITLE_PATTERN.matcher(head);
+        if (og.find()) {
+            String t = Jsoup.parse(og.group(1)).text().trim();
+            if (!t.isEmpty()) return t;
+        }
+        Matcher tm = HTML_TITLE_PATTERN.matcher(head);
+        if (tm.find()) {
+            String t = Jsoup.parse(tm.group(1)).text().trim();
+            if (t.endsWith(" - YouTube")) {
+                t = t.substring(0, t.length() - " - YouTube".length()).trim();
+            }
+            if (!t.isEmpty()) return t;
+        }
+        return null;
+    }
+
+    private record BalancedSlice(String json, int nextPos, int scannedChars) {}
+
+    private static BalancedSlice extractBalancedJsonSlice(String text, int startIdx, int maxChars) {
         int depth = 0;
         boolean inString = false;
         boolean escaped = false;
-        int endLimit = Math.min(text.length(), startIdx + maxChars);
+        int endLimit = Math.min(text.length(), startIdx + Math.max(0, maxChars));
         for (int i = startIdx; i < endLimit; i++) {
             char c = text.charAt(i);
             if (inString) {
@@ -646,12 +803,14 @@ public class WebPageFetcher implements AutoCloseable {
                 } else if (c == '}') {
                     depth--;
                     if (depth == 0) {
-                        return text.substring(startIdx, i + 1);
+                        int consumed = i - startIdx + 1;
+                        return new BalancedSlice(text.substring(startIdx, i + 1), i + 1, consumed);
                     }
                 }
             }
         }
-        return null;
+        int scanned = Math.max(1, endLimit - startIdx);
+        return new BalancedSlice(null, endLimit, scanned);
     }
 
     private static String jsonStr(JsonObject o, String key) {

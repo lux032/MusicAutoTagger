@@ -549,6 +549,7 @@ public class ReviewItem {
     public static class OnlineTrack {
         private int discNo;
         private int trackNo;
+        private String mediumTitle;
         private String title;
         private String artist;
         private List<String> artists = new ArrayList<>();

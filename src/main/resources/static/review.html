@@ -1706,7 +1706,7 @@
                 ${stale ? `<span class="tag stale">${escapeHtml(t('review.evidence.stale'))}</span>` : ''}
                 <span class="sec-meta">${escapeHtml(tf('review.online.meta', item.onlineSearchProvider || '', item.onlineSearchModel || '', item.onlineSearchedAt ? new Date(item.onlineSearchedAt).toLocaleString(I18n.language === 'zh_CN' ? 'zh-CN' : 'en-US') : '-'))}</span></div>
             ${stale && pending ? `<div class="banner warn" style="margin:0 0 10px">${ICON.warn}<div class="grow">${escapeHtml(t('review.online.select.stale'))}</div></div>` : ''}
-            ${cards ? `<div class="cands" ${pending ? 'role="radiogroup"' : ''}>${cards}</div>` : `<div class="hint">${escapeHtml(t('review.online.none'))}</div>`}
+            ${cards ? `<div class="cands" ${pending ? 'role="radiogroup"' : ''}>${cards}</div>` : `<div class="hint">${escapeHtml(t('review.online.none'))}</div>${pending && item.resolutionNote ? `<div class="sub" style="margin-top:6px">${escapeHtml(item.resolutionNote)}</div>` : ''}`}
             ${clues.length ? `<details class="plain-details" style="margin-top:10px"><summary>${escapeHtml(tf('review.clues.summary', clues.length))}</summary>
                 <div class="body">${clues.map(s => `<div>${linkOrText(s.url, s.title || s.url || t('review.clue'))}</div>`).join('')}</div></details>` : ''}
         </section>`;

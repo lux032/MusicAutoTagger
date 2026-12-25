@@ -191,6 +191,15 @@ public class MusicBrainzCreditsEnrichmentService {
         Map<String, MusicMetadata> localHintsByKey = new LinkedHashMap<>();
         Set<String> targetKeys = new LinkedHashSet<>();
 
+        Map<Integer, String> mediumTitleByDisc = new LinkedHashMap<>();
+        if (detail.media() != null) {
+            for (MusicBrainzClient.ReleaseMediumDetail m : detail.media()) {
+                if (m != null && m.title() != null && !m.title().isBlank()) {
+                    mediumTitleByDisc.putIfAbsent(m.position(), m.title().trim());
+                }
+            }
+        }
+
         List<ReviewItem.OnlineTrack> candidateTracks = new ArrayList<>();
         String archivedOutputDir = null;
         int inScopeCount = 0;
@@ -255,6 +264,7 @@ public class MusicBrainzCreditsEnrichmentService {
             ReviewItem.OnlineTrack track = new ReviewItem.OnlineTrack();
             track.setDiscNo(ot.discNo());
             track.setTrackNo(ot.trackNo());
+            track.setMediumTitle(mediumTitleByDisc.get(ot.discNo()));
             track.setTitle(ot.title());
             track.setArtist(ot.artistDisplay());
             track.setArtists(new ArrayList<>(ot.artists()));
@@ -294,6 +304,7 @@ public class MusicBrainzCreditsEnrichmentService {
         syntheticCandidate.setArtist(detail.albumArtistDisplay());
         syntheticCandidate.setAlbumArtists(new ArrayList<>(detail.albumArtists()));
         syntheticCandidate.setReleaseDate(detail.date());
+        syntheticCandidate.setEdition(detail.disambiguation());
         syntheticCandidate.setCountry(detail.country());
         syntheticCandidate.setLabel(detail.recordLabel());
         syntheticCandidate.setCatalogNumber(detail.catalogNumber());

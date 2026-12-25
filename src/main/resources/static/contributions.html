@@ -1194,10 +1194,14 @@
         let onlineHtml = '';
         const of = cfg.onlineField;
         if (of) {
+            const noteHtml = of.notes
+                ? `<div class="ce-meta-line" style="color:var(--text-soft);font-size:11.5px;">${esc(of.notes)}</div>`
+                : '';
             if (of.status === 'CONFLICT' && Array.isArray(of.candidates) && of.candidates.length) {
                 onlineHtml = `
                     <div class="ce-conflict-box">
                         <strong style="color:#9a5b00;">${esc(t('contrib.credits.conflict.title'))}</strong>
+                        ${noteHtml}
                         ${of.candidates.map((cand, ci) => {
                             const names = Array.isArray(cand.names) ? cand.names.join(', ') : '';
                             const urls = (Array.isArray(cand.urls) ? cand.urls : []).map(safeExternalUrl).filter(Boolean);
@@ -1218,10 +1222,13 @@
                 const evItems = of.evidence.slice(0, 2);
                 const statusBadge = of.status === 'VERIFIED'
                     ? `<span class="pill ok">${esc(t('contrib.step3.works.badge.verified'))}</span>`
-                    : (of.status === 'PROBABLE' ? `<span class="pill warn">${esc(t('contrib.step3.works.badge.probable'))}</span>` : '');
+                    : (of.status === 'PROBABLE'
+                        ? `<span class="pill warn">${esc(t('contrib.step3.works.badge.probable'))}</span>`
+                        : `<span class="pill">${esc(t('contrib.credits.badge.reference_only'))}</span>`);
                 onlineHtml = `
                     <div class="ce-evidence-box">
                         <div class="ce-meta-line">${statusBadge}${Array.isArray(of.names) && of.names.length ? `<strong>${esc(of.names.join(', '))}</strong>` : ''}</div>
+                        ${noteHtml}
                         ${evItems.map(ev => {
                             const u = safeExternalUrl(ev.url);
                             return `
@@ -1231,9 +1238,11 @@
                         }).join('')}
                     </div>`;
             } else if (of.status === 'NOT_FOUND') {
-                onlineHtml = `<div class="ce-meta-line"><span class="pill">${esc(t('contrib.credits.source.NOT_FOUND'))}</span></div>`;
+                onlineHtml = `<div class="ce-meta-line"><span class="pill">${esc(t('contrib.credits.source.NOT_FOUND'))}</span></div>${noteHtml}`;
             } else if (of.status === 'NOT_SEARCHED' && !cfg.mbExisting.length) {
-                onlineHtml = `<div class="ce-meta-line"><span class="pill">${esc(t('contrib.credits.source.NOT_SEARCHED'))}</span></div>`;
+                onlineHtml = `<div class="ce-meta-line"><span class="pill">${esc(t('contrib.credits.source.NOT_SEARCHED'))}</span></div>${noteHtml}`;
+            } else if (noteHtml) {
+                onlineHtml = noteHtml;
             }
         }
 

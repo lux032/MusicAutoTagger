@@ -334,4 +334,150 @@ class CreditEvidenceVerifierTest {
         assertEquals(ReviewItem.CreditStatus.NOT_FOUND, nativeTrack.getCreditDetail().getComposers().getStatus(),
             "Empty-quote URL-only native citation must not be admitted");
     }
+
+    @Test
+    void handlesSingleStringNamesPlatformEquivalenceLiveMediumTitleAndEmptyNamesNotes() {
+        // 1. parseCreditDetailJson 兼容单字符串 names 容错
+        com.google.gson.JsonObject rawTrack = com.google.gson.JsonParser.parseString("""
+            {
+              "version_type": "original",
+              "credit_detail": {
+                "composers": {
+                  "names": "星街すいせい",
+                  "status": "verified",
+                  "evidence": [{"url": "https://www.uta-net.com/song/366918/?target=kashi", "quote": "作曲: 星街すいせい", "version_match": "exact_version"}]
+                },
+                "lyricists": {
+                  "names": [],
+                  "status": "not_found",
+                  "evidence": [{"url": "https://youtu.be/DeAD2b1x3tQ", "quote": "Lyrics by ナナホシ管弦楽団", "version_match": "original_only"}]
+                },
+                "arrangers": {
+                  "names": ["ナナホシ管弦楽団"],
+                  "status": "verified",
+                  "evidence": [{"url": "https://youtu.be/DeAD2b1x3tQ", "quote": "Arranged by ナナホシ管弦楽団", "version_match": "original_only"}]
+                }
+              }
+            }
+            """).getAsJsonObject();
+
+        ReviewItem.TrackCreditDetail parsed = CreditEvidenceVerifier.parseCreditDetailJson(rawTrack);
+        assertNotNull(parsed);
+        assertEquals(List.of("星街すいせい"), parsed.getComposers().getNames());
+
+        // 2. 平台同实体 URL 等价匹配（youtu.be 命中 youtube.com/watch 池，uta-net ?target=kashi 命中无参池）
+        //    + 碟片标题 "8TH ANNIVERSARY ACOUSTIC LIVE" 触发特殊版本编曲拦截
+        //    + names 为空但保留参考证据时必须附带非空 notes 说明
+        String ytPoolUrl = "https://www.youtube.com/watch?v=DeAD2b1x3tQ";
+        String ytCanon = WebSearchClient.canonicalizeUrl(ytPoolUrl);
+        String utanetPoolUrl = "https://www.uta-net.com/song/366918/";
+        String utanetCanon = WebSearchClient.canonicalizeUrl(utanetPoolUrl);
+
+        Map<String, WebPageFetcher.FetchedPage> fetchedPages = Map.of(
+            ytCanon, new WebPageFetcher.FetchedPage(ytPoolUrl, ytCanon, "youtube_official", true, "direct_http", "ok",
+                "YT_TITLE: 月に向かって撃て / 星街すいせい\nYT_CHANNEL: Suisei Channel\nYT_DESCRIPTION:\nLyrics by ナナホシ管弦楽団\nArranged by ナナホシ管弦楽団",
+                "YT_TITLE: 月に向かって撃て / 星街すいせい\nYT_CHANNEL: Suisei Channel\nYT_DESCRIPTION:\nLyrics by ナナホシ管弦楽団\nArranged by ナナホシ管弦楽団")
+        );
+        Map<String, WebSearchClient.Citation> citationPool = Map.of(
+            utanetCanon, WebSearchClient.Citation.of(utanetPoolUrl, "綺麗事 歌詞", null, true),
+            ytCanon, WebSearchClient.Citation.of(ytPoolUrl, "YouTube", null, true)
+        );
+
+        ReviewItem.OnlineTrack track = new ReviewItem.OnlineTrack();
+        track.setTitle("綺麗事");
+        track.setMediumTitle("8TH ANNIVERSARY ACOUSTIC LIVE");
+        track.setCreditDetail(parsed);
+
+        CreditEvidenceVerifier.verifyTrack(track, "星街すいせい", fetchedPages, citationPool, true, true);
+
+        // 单字符串 names 经 Uta-Net ?target=kashi 归一化命中池内 URL，升级为 VERIFIED
+        assertEquals(ReviewItem.CreditStatus.VERIFIED, track.getCreditDetail().getComposers().getStatus());
+        assertEquals(List.of("星街すいせい"), track.getComposers());
+
+        // 空 names 保留参考引文时必须写入明确 notes，且绑定到池内真实 YouTube URL
+        assertEquals(ReviewItem.CreditStatus.NOT_FOUND, track.getCreditDetail().getLyricists().getStatus());
+        assertEquals(1, track.getCreditDetail().getLyricists().getEvidence().size());
+        assertEquals(ytPoolUrl, track.getCreditDetail().getLyricists().getEvidence().get(0).getUrl());
+        assertNotNull(track.getCreditDetail().getLyricists().getNotes());
+        assertFalse(track.getCreditDetail().getLyricists().getNotes().isBlank());
+
+        // 即使 version_type="original"，碟片标题 "8TH ANNIVERSARY ACOUSTIC LIVE" 仍触发编曲防继承拦截
+        assertEquals(ReviewItem.CreditStatus.NOT_FOUND, track.getCreditDetail().getArrangers().getStatus());
+        assertTrue(track.getArrangers().isEmpty());
+        assertNotNull(track.getCreditDetail().getArrangers().getNotes());
+    }
+
+    @Test
+    void enforcesYoutubeChannelOwnershipCrossRegionExactFallbackAndInstrumentalMediumGuard() {
+        // 1. YouTube 无 YT_CHANNEL 行或频道不匹配（即便标题含艺人名）不得升级为 VERIFIED
+        String fanUrl = "https://www.youtube.com/watch?v=FanUpload11";
+        String fanCanon = WebSearchClient.canonicalizeUrl(fanUrl);
+        String officialUrl = "https://www.youtube.com/watch?v=OffUpload22";
+        String officialCanon = WebSearchClient.canonicalizeUrl(officialUrl);
+
+        Map<String, WebPageFetcher.FetchedPage> ytPages = Map.of(
+            fanCanon, new WebPageFetcher.FetchedPage(fanUrl, fanCanon, "youtube_official", true, "direct_http", "ok",
+                "YT_TITLE: HIMEHINA - VAMPY (Fan Lyric Video)\nYT_DESCRIPTION:\n作曲：Soma Genda",
+                "YT_TITLE: HIMEHINA - VAMPY (Fan Lyric Video)\nYT_DESCRIPTION:\n作曲：Soma Genda"),
+            officialCanon, new WebPageFetcher.FetchedPage(officialUrl, officialCanon, "youtube_official", true, "direct_http", "ok",
+                "YT_TITLE: VAMPY MV\nYT_CHANNEL: HIMEHINA Channel\nYT_DESCRIPTION:\n作曲：Soma Genda",
+                "YT_TITLE: VAMPY MV\nYT_CHANNEL: HIMEHINA Channel\nYT_DESCRIPTION:\n作曲：Soma Genda")
+        );
+
+        ReviewItem.OnlineTrack ytTrack = new ReviewItem.OnlineTrack();
+        ytTrack.setTitle("VAMPY");
+        ReviewItem.TrackCreditDetail yd = new ReviewItem.TrackCreditDetail();
+        yd.setVersionType("original");
+        yd.setComposers(field(ReviewItem.CreditStatus.VERIFIED, List.of("Soma Genda"), List.of(
+            ev(fanUrl, "youtube_official", "作曲：Soma Genda", "exact_version")
+        )));
+        yd.setArrangers(field(ReviewItem.CreditStatus.VERIFIED, List.of("Soma Genda"), List.of(
+            ev(officialUrl, "youtube_official", "作曲：Soma Genda", "exact_version")
+        )));
+        ytTrack.setCreditDetail(yd);
+        CreditEvidenceVerifier.verifyTrack(ytTrack, "HIMEHINA", ytPages, Map.of(), false, true);
+
+        assertEquals(ReviewItem.CreditStatus.PROBABLE, ytTrack.getCreditDetail().getComposers().getStatus(),
+            "YouTube without matching YT_CHANNEL must stay PROBABLE even if artist appears in YT_TITLE");
+        assertEquals(ReviewItem.CreditStatus.VERIFIED, ytTrack.getCreditDetail().getArrangers().getStatus(),
+            "YouTube with matching YT_CHANNEL upgrades to VERIFIED");
+
+        // 2. 精确 JP Apple Music 引用 + 仅抓取英文 US 等价页：绝不可因 US 英文页不含日文原文而反杀精确 JP 引用
+        String jpApple = "https://music.apple.com/jp/album/tribute-to-khaos/6850084964";
+        String usApple = "https://music.apple.com/us/album/tribute-to-khaos/6850084964";
+        Map<String, WebPageFetcher.FetchedPage> crossRegionPages = Map.of(
+            WebSearchClient.canonicalizeUrl(jpApple), WebPageFetcher.FetchedPage.failed(jpApple, "music_store_platform", "direct_http", "http_403"),
+            WebSearchClient.canonicalizeUrl(usApple), new WebPageFetcher.FetchedPage(usApple, WebSearchClient.canonicalizeUrl(usApple),
+                "music_store_platform", true, "direct_http", "ok", "English US storefront page only", "English US storefront page only")
+        );
+        Map<String, WebSearchClient.Citation> crossRegionCitations = Map.of(
+            WebSearchClient.canonicalizeUrl(jpApple), WebSearchClient.Citation.of(jpApple, "Apple Music JP", null, true)
+        );
+        ReviewItem.OnlineTrack crTrack = new ReviewItem.OnlineTrack();
+        crTrack.setTitle("綺麗事");
+        ReviewItem.TrackCreditDetail crd = new ReviewItem.TrackCreditDetail();
+        crd.setVersionType("original");
+        crd.setComposers(field(ReviewItem.CreditStatus.VERIFIED, List.of("星街すいせい"), List.of(
+            ev(jpApple, "music_store_platform", "作曲：星街すいせい", "exact_version")
+        )));
+        crTrack.setCreditDetail(crd);
+        CreditEvidenceVerifier.verifyTrack(crTrack, "星街すいせい", crossRegionPages, crossRegionCitations, true, true);
+        assertEquals(ReviewItem.CreditStatus.VERIFIED, crTrack.getCreditDetail().getComposers().getStatus(),
+            "Cross-region US fetched page must not reject exact JP opened citation");
+        assertEquals(jpApple, crTrack.getCreditDetail().getComposers().getEvidence().get(0).getUrl());
+
+        // 3. 伴奏碟片标题（Off Vocal / Instrumental）在曲名不含伴奏字样时同样必须拦截作词人
+        ReviewItem.OnlineTrack instDiscTrack = new ReviewItem.OnlineTrack();
+        instDiscTrack.setTitle("綺麗事");
+        instDiscTrack.setMediumTitle("Disc 2 - Off Vocal");
+        ReviewItem.TrackCreditDetail id = new ReviewItem.TrackCreditDetail();
+        id.setVersionType("original");
+        id.setLyricists(field(ReviewItem.CreditStatus.VERIFIED, List.of("星街すいせい"), List.of(
+            ev(jpApple, "music_store_platform", "作詞：星街すいせい", "exact_version")
+        )));
+        instDiscTrack.setCreditDetail(id);
+        CreditEvidenceVerifier.verifyTrack(instDiscTrack, "星街すいせい", Map.of(), crossRegionCitations, true, true);
+        assertEquals(ReviewItem.CreditStatus.NOT_FOUND, instDiscTrack.getCreditDetail().getLyricists().getStatus());
+        assertTrue(instDiscTrack.getLyricists().isEmpty());
+    }
 }
