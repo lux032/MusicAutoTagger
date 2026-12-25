@@ -752,39 +752,40 @@ class MusicBrainzCreditsEnrichmentServiceTest {
             }
         };
 
-        OnlineIdentificationService realOnlineWithNative = new OnlineIdentificationService(
-            cfg, null, null, null, null, fakeNativeClient);
-        MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
-        MusicBrainzCreditsEnrichmentService svc = new MusicBrainzCreditsEnrichmentService(
-            cfg, mbClient, null, null, realOnlineWithNative, store);
+        try (OnlineIdentificationService realOnlineWithNative = new OnlineIdentificationService(
+                cfg, null, null, null, null, fakeNativeClient, offlineFetcher(cfg), null)) {
+            MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
+            MusicBrainzCreditsEnrichmentService svc = new MusicBrainzCreditsEnrichmentService(
+                cfg, mbClient, null, null, realOnlineWithNative, store);
 
-        List<OnlineIdentificationService.SearchProgress> events = new ArrayList<>();
-        var req = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
-            REL_ID, outAlbum.toString(), "NativeAlbum",
-            List.of(new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(
-                track1File.toString(), track1File.toString(), REC_1, "Native Song", "C,L,A")),
-            true);
-        svc.enrich(req, events::add);
+            List<OnlineIdentificationService.SearchProgress> events = new ArrayList<>();
+            var req = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+                REL_ID, outAlbum.toString(), "NativeAlbum",
+                List.of(new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(
+                    track1File.toString(), track1File.toString(), REC_1, "Native Song", "C,L,A")),
+                true);
+            svc.enrich(req, events::add);
 
-        List<String> codes = events.stream().map(OnlineIdentificationService.SearchProgress::stageCode).toList();
-        assertFalse(codes.contains("NATIVE_SEARCH"), "不应泄露未映射的底层阶段码 NATIVE_SEARCH: " + codes);
-        assertFalse(codes.contains("NATIVE_RETRY"), "不应泄露未映射的底层阶段码 NATIVE_RETRY: " + codes);
-        assertTrue(codes.contains("CREDITS_NATIVE_SEARCH"), "应上报 CREDITS_NATIVE_SEARCH: " + codes);
-        assertTrue(codes.contains("CREDITS_NATIVE_RETRY"), "应上报 CREDITS_NATIVE_RETRY: " + codes);
-        assertTrue(codes.contains("CREDITS_VERIFYING"), "应上报 CREDITS_VERIFYING: " + codes);
+            List<String> codes = events.stream().map(OnlineIdentificationService.SearchProgress::stageCode).toList();
+            assertFalse(codes.contains("NATIVE_SEARCH"), "不应泄露未映射的底层阶段码 NATIVE_SEARCH: " + codes);
+            assertFalse(codes.contains("NATIVE_RETRY"), "不应泄露未映射的底层阶段码 NATIVE_RETRY: " + codes);
+            assertTrue(codes.contains("CREDITS_NATIVE_SEARCH"), "应上报 CREDITS_NATIVE_SEARCH: " + codes);
+            assertTrue(codes.contains("CREDITS_NATIVE_RETRY"), "应上报 CREDITS_NATIVE_RETRY: " + codes);
+            assertTrue(codes.contains("CREDITS_VERIFYING"), "应上报 CREDITS_VERIFYING: " + codes);
 
-        OnlineIdentificationService.SearchProgress searchEv = events.stream()
-            .filter(e -> "CREDITS_NATIVE_SEARCH".equals(e.stageCode())).findFirst().orElseThrow();
-        assertEquals(1, searchEv.current());
-        assertEquals(2, searchEv.total());
-        assertEquals(45, searchEv.percent());
+            OnlineIdentificationService.SearchProgress searchEv = events.stream()
+                .filter(e -> "CREDITS_NATIVE_SEARCH".equals(e.stageCode())).findFirst().orElseThrow();
+            assertEquals(1, searchEv.current());
+            assertEquals(2, searchEv.total());
+            assertEquals(45, searchEv.percent());
 
-        OnlineIdentificationService.SearchProgress retryEv = events.stream()
-            .filter(e -> "CREDITS_NATIVE_RETRY".equals(e.stageCode())).findFirst().orElseThrow();
-        assertEquals(1, retryEv.current());
-        assertEquals(2, retryEv.total());
-        assertEquals(2, retryEv.citations());
-        assertEquals(50, retryEv.percent());
+            OnlineIdentificationService.SearchProgress retryEv = events.stream()
+                .filter(e -> "CREDITS_NATIVE_RETRY".equals(e.stageCode())).findFirst().orElseThrow();
+            assertEquals(1, retryEv.current());
+            assertEquals(2, retryEv.total());
+            assertEquals(2, retryEv.citations());
+            assertEquals(50, retryEv.percent());
+        }
     }
 
     @Test
@@ -851,34 +852,49 @@ class MusicBrainzCreditsEnrichmentServiceTest {
             }
         };
 
-        OnlineIdentificationService realOnline = new OnlineIdentificationService(cfg, null, null, null, null, stubNative);
-        MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
-        MusicBrainzCreditsEnrichmentService svc = new MusicBrainzCreditsEnrichmentService(
-            cfg, mbClient, null, null, realOnline, store);
+        try (OnlineIdentificationService realOnline = new OnlineIdentificationService(
+                cfg, null, null, null, null, stubNative, offlineFetcher(cfg), null)) {
+            MbContributionStore store = MbContributionStore.forReviewQueuePath(cfg.getReviewQueuePath());
+            MusicBrainzCreditsEnrichmentService svc = new MusicBrainzCreditsEnrichmentService(
+                cfg, mbClient, null, null, realOnline, store);
 
-        var req = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
-            REL_ID, outAlbum.toString(), "だって僕は",
-            List.of(
-                new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(f1.toString(), f1.toString(), REC_1, "ビビデバ", "C,L,A"),
-                new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(f2.toString(), f2.toString(), REC_2, "夜を待つよ", "C,L,A")),
-            false);
-        var res = svc.enrich(req, null);
+            var req = new MusicBrainzCreditsEnrichmentService.EnrichmentRequest(
+                REL_ID, outAlbum.toString(), "だって僕は",
+                List.of(
+                    new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(f1.toString(), f1.toString(), REC_1, "ビビデバ", "C,L,A"),
+                    new MusicBrainzCreditsEnrichmentService.TargetTrackSpec(f2.toString(), f2.toString(), REC_2, "夜を待つよ", "C,L,A")),
+                false);
+            var res = svc.enrich(req, null);
 
-        assertEquals(1, capturedPrompts.size(), "两首现场曲词曲均在首轮满足后应早停（不因缺现场编曲触发多余补漏）");
-        assertFalse(capturedSystems.get(0).contains("five candidates"), "应使用专用幕后系统提示而非专辑候选系统提示");
-        String p0 = capturedPrompts.get(0);
-        assertTrue(p0.contains("EDITION / DISAMBIGUATION: 完全生産限定盤"));
-        assertTrue(p0.contains("disc_title=\"8TH ANNIVERSARY ACOUSTIC LIVE\""));
-        assertTrue(p0.contains("artist=\"Midnight Grand Orchestra\""));
-        assertTrue(p0.contains("LIVE / ACOUSTIC / BONUS DISC RULE"));
-        assertTrue(p0.contains("PREFERRED SOURCE LANGUAGE / REGION: JP"));
+            assertEquals(1, capturedPrompts.size(), "两首现场曲词曲均在首轮满足后应早停（不因缺现场编曲触发多余补漏）");
+            assertFalse(capturedSystems.get(0).contains("five candidates"), "应使用专用幕后系统提示而非专辑候选系统提示");
+            String p0 = capturedPrompts.get(0);
+            assertTrue(p0.contains("EDITION / DISAMBIGUATION: 完全生産限定盤"));
+            assertTrue(p0.contains("disc_title=\"8TH ANNIVERSARY ACOUSTIC LIVE\""));
+            assertTrue(p0.contains("artist=\"Midnight Grand Orchestra\""));
+            assertTrue(p0.contains("LIVE / ACOUSTIC / BONUS DISC RULE"));
+            assertTrue(p0.contains("PREFERRED SOURCE LANGUAGE / REGION: JP"));
 
-        MbContributionItem.ContributionTrack ct1 = res.item().getDraft().getTracks().get(0);
-        assertEquals(List.of("ツミキ"), ct1.getComposers());
-        assertEquals(List.of("ツミキ"), ct1.getLyricists());
-        assertTrue(ct1.getArrangers().isEmpty(), "现场不插电碟必须阻断原版编曲继承");
-        MbContributionItem.ContributionTrack ct2 = res.item().getDraft().getTracks().get(1);
-        assertEquals(List.of("TAKU INOUE"), ct2.getComposers());
-        assertEquals(List.of("星街すいせい"), ct2.getLyricists());
+            MbContributionItem.ContributionTrack ct1 = res.item().getDraft().getTracks().get(0);
+            assertEquals(List.of("ツミキ"), ct1.getComposers());
+            assertEquals(List.of("ツミキ"), ct1.getLyricists());
+            assertTrue(ct1.getArrangers().isEmpty(), "现场不插电碟必须阻断原版编曲继承");
+            MbContributionItem.ContributionTrack ct2 = res.item().getDraft().getTracks().get(1);
+            assertEquals(List.of("TAKU INOUE"), ct2.getComposers());
+            assertEquals(List.of("星街すいせい"), ct2.getLyricists());
+        }
+    }
+
+    private static WebPageFetcher offlineFetcher(MusicConfig cfg) {
+        return new WebPageFetcher(cfg, null) {
+            @Override
+            public FetchedPage fetchDirectOnly(String rawUrl, String artistHint) {
+                return FetchedPage.failed(
+                    rawUrl,
+                    WebSearchClient.SourceReliability.classifySourceType(rawUrl, artistHint),
+                    "direct_http",
+                    "offline_test_stub");
+            }
+        };
     }
 }

@@ -5,6 +5,7 @@ import com.lux032.musicautotagger.model.ReviewItem;
 import com.lux032.musicautotagger.service.llm.LlmArtistSplitter;
 import com.lux032.musicautotagger.service.llm.LlmClient;
 import com.lux032.musicautotagger.service.llm.TavilyWebSearchClient;
+import com.lux032.musicautotagger.service.llm.WebPageFetcher;
 import com.lux032.musicautotagger.service.llm.WebSearchClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -39,6 +40,19 @@ class OnlineIdentificationServiceCreditsAndRegionTest {
         reviewQueue = new ReviewQueueService(config);
         tagWriter = new TagWriterService(config);
         service = new OnlineIdentificationService(config, reviewQueue, tagWriter, null, null);
+    }
+
+    private WebPageFetcher offlineFetcher() {
+        return new WebPageFetcher(config, null) {
+            @Override
+            public FetchedPage fetchDirectOnly(String rawUrl, String artistHint) {
+                return FetchedPage.failed(
+                    rawUrl,
+                    WebSearchClient.SourceReliability.classifySourceType(rawUrl, artistHint),
+                    "direct_http",
+                    "offline_test_stub");
+            }
+        };
     }
 
     @Test
@@ -464,7 +478,7 @@ class OnlineIdentificationServiceCreditsAndRegionTest {
 
         config.setOnlineCreditsEnrichEnabled(false);
         try (OnlineIdentificationService nativeSvc = new OnlineIdentificationService(
-                config, reviewQueue, tagWriter, null, null, stubNative)) {
+                config, reviewQueue, tagWriter, null, null, stubNative, offlineFetcher(), null)) {
             ReviewItem saved = nativeSvc.search(albumDir.toFile(), "MANUAL", false);
             assertEquals(2, prompts.size());
             assertTrue(prompts.get(1).contains("FIRST ROUND CANDIDATE REJECTION REASONS"),
@@ -567,7 +581,7 @@ class OnlineIdentificationServiceCreditsAndRegionTest {
         };
 
         try (OnlineIdentificationService nativeSvc = new OnlineIdentificationService(
-                config, reviewQueue, tagWriter, null, null, stubNative)) {
+                config, reviewQueue, tagWriter, null, null, stubNative, offlineFetcher(), null)) {
             var res = nativeSvc.enrichCreditsForKnownRelease(candidate, java.util.Map.of(), java.util.Map.of(),
                 (stage, cur, tot, cit, det) -> stages.add(stage));
             assertFalse(res.interrupted());
@@ -625,7 +639,7 @@ class OnlineIdentificationServiceCreditsAndRegionTest {
             }
         };
         try (OnlineIdentificationService intSvc = new OnlineIdentificationService(
-                config, reviewQueue, tagWriter, null, null, interruptClient)) {
+                config, reviewQueue, tagWriter, null, null, interruptClient, offlineFetcher(), null)) {
             var res = intSvc.enrichCreditsForKnownRelease(interruptedCand, java.util.Map.of(), java.util.Map.of(), null);
             assertTrue(res.interrupted());
             assertEquals(2, callCounter.get(), "收到中断后必须立刻中止后续批次");
